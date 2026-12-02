@@ -1,5 +1,21 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="112" fill="#1a1b26"/>
-  <rect x="44" y="44" width="424" height="424" rx="84" fill="#24283b" stroke="#7aa2f7" stroke-width="14"/>
-  <path d="M168 264l62 62 122-136" fill="none" stroke="#9ece6a" stroke-width="36" stroke-linecap="round" stroke-linejoin="round"/>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#161826"/>
+      <stop offset="100%" stop-color="#0d0f18"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#bb9af7"/>
+      <stop offset="100%" stop-color="#7aa2f7"/>
+    </linearGradient>
+  </defs>
+  <rect x="24" y="24" width="464" height="464" rx="76" fill="url(#bg)" stroke="url(#rim)" stroke-width="10"/>
+  <g stroke="#0f111a" stroke-width="8" stroke-linejoin="round">
+    <polygon points="266,82 159,184 261,246" fill="#bb9af7"/>
+    <polygon points="266,82 261,246 353,169" fill="#7aa2f7"/>
+    <polygon points="159,184 118,292 246,333 261,246" fill="#9d7cd8"/>
+    <polygon points="353,169 261,246 246,333 399,276" fill="#7dcfff"/>
+    <polygon points="118,292 210,415 246,333" fill="#565f89"/>
+    <polygon points="246,333 210,415 343,430 399,276" fill="#3d59a1"/>
+  </g>
 </svg>
