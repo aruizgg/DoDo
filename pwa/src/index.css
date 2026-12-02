@@ -1,15 +1,20 @@
 @import "tailwindcss";
 
+@theme {
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
 @layer base {
   html,
   body {
-    background-color: #1a1b26;
+    background-color: #0f111a;
     color: #c0caf5;
+    font-family: var(--font-mono);
     overscroll-behavior-y: contain;
     -webkit-tap-highlight-color: transparent;
   }
 }
 
 .safe-bottom {
-  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+  padding-bottom: max(0.65rem, env(safe-area-inset-bottom));
 }

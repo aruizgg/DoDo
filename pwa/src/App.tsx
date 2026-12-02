@@ -1,17 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Check,
-  Cloud,
-  CloudOff,
   Eye,
   EyeOff,
   Pencil,
-  Plus,
   RefreshCw,
   Search,
   Settings,
   Trash2,
   X,
+  CornerDownLeft,
 } from 'lucide-react';
 import { SettingsModal } from './components/SettingsModal';
 import {
@@ -30,6 +27,7 @@ import {
   saveConfig,
   saveQueue,
 } from './lib/storage';
+import { parseTaskDisplay } from './lib/taskDisplay';
 
 type SyncState = 'idle' | 'syncing' | 'synced' | 'offline' | 'error';
 
@@ -68,7 +66,6 @@ export function App() {
   baseContentRef.current = baseContent;
   baseShaRef.current = baseSha;
 
-  // Derived document = cached/remote base + local pending ops applied optimistically
   const doc = useMemo(() => {
     const parsed = MarkdownDocument.parse(baseContent);
     if (pendingOps.length > 0) {
@@ -131,7 +128,7 @@ export function App() {
         }
       } catch (err) {
         setSyncState(navigator.onLine ? 'error' : 'offline');
-        setSyncError(err instanceof Error ? err.message : 'Error de sincronización');
+        setSyncError(err instanceof Error ? err.message : 'sync failed');
       } finally {
         syncInFlightRef.current = false;
       }
@@ -139,7 +136,6 @@ export function App() {
     [cfg]
   );
 
-  // Initial load & online/visibility listeners
   useEffect(() => {
     if (isConfigValid(cfg)) {
       void flushQueue(cfg);
@@ -161,7 +157,6 @@ export function App() {
       }
     };
 
-    // Silent 5-second background auto-sync using ETag (304 Not Modified = 0 quota cost)
     const intervalId = window.setInterval(async () => {
       if (
         document.visibilityState !== 'visible' ||
@@ -186,7 +181,7 @@ export function App() {
           etagRef.current = remote.etag;
         }
       } catch {
-        // Silent background poll: ignore transient network errors
+        // Silent background poll
       } finally {
         bgPollingRef.current = false;
       }
@@ -293,131 +288,155 @@ export function App() {
     return groups;
   }, [visibleTasks]);
 
-  const pendingCount = allTasks.filter((t) => !t.done).length;
-  const doneCount = allTasks.length - pendingCount;
+  const totalCount = allTasks.length;
+  const doneCount = allTasks.filter((t) => t.done).length;
+  const pendingCount = totalCount - doneCount;
+  const progressPct = totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0;
 
   const handleSaveConfig = (nextCfg: GitHubConfig) => {
     saveConfig(nextCfg);
     setCfg(nextCfg);
     setShowSettings(false);
     setBaseSha('');
+    etagRef.current = undefined;
     void flushQueue(nextCfg);
   };
 
+  const syncDotColor =
+    syncState === 'error'
+      ? 'bg-[#f7768e]'
+      : !isOnline || syncState === 'offline'
+        ? 'bg-[#e0af68]'
+        : syncState === 'syncing'
+          ? 'bg-[#7aa2f7] animate-pulse'
+          : 'bg-[#9ece6a]';
+
   return (
-    <div className="mx-auto flex min-h-dvh max-w-xl flex-col bg-[#1a1b26] text-[#c0caf5]">
-      {/* Sticky Header */}
-      <header className="sticky top-0 z-20 border-b border-[#292e42] bg-[#1a1b26]/95 px-4 pt-3 pb-2.5 backdrop-blur-md">
-        <div className="flex items-center justify-between gap-2">
-          <div className="min-w-0">
-            <h1 className="truncate text-base font-bold tracking-tight text-[#c0caf5]">
+    <div className="mx-auto flex min-h-dvh max-w-xl flex-col bg-[#0f111a] font-mono text-[#c0caf5]">
+      {/* Omarchy / Waybar-style top statusline */}
+      <header className="sticky top-0 z-20 border-b border-[#292e42] bg-[#0f111a]/95 backdrop-blur-sm">
+        <div className="flex items-center justify-between gap-2 px-3.5 pt-3 pb-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className={`h-2 w-2 shrink-0 ${syncDotColor}`} />
+            <span className="text-xs font-bold text-[#7aa2f7]">❯</span>
+            <h1 className="truncate text-sm font-semibold tracking-tight text-[#c0caf5]">
               {cfg.path || '_ToDo.md'}
             </h1>
-            <div className="mt-0.5 flex items-center gap-2 text-xs text-[#a9b1d6]">
-              <span>
-                {pendingCount} pendientes · {doneCount} hechas
+            {pendingOps.length > 0 && (
+              <span className="border border-[#e0af68]/50 bg-[#e0af68]/10 px-1.5 py-0.5 text-[10px] text-[#e0af68]">
+                +{pendingOps.length}
               </span>
-              {pendingOps.length > 0 && (
-                <span className="rounded-full bg-[#e0af68]/20 px-1.5 py-0.5 text-[10px] font-medium text-[#e0af68]">
-                  {pendingOps.length} en cola
-                </span>
-              )}
-            </div>
+            )}
           </div>
 
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-0.5">
             <button
               type="button"
               onClick={() => setShowSearch((s) => !s)}
-              className={`rounded-xl p-2 transition ${
-                showSearch || filter
-                  ? 'bg-[#7aa2f7]/20 text-[#7aa2f7]'
-                  : 'text-[#a9b1d6] hover:bg-[#24283b]'
+              className={`p-1.5 transition ${
+                showSearch || filter ? 'text-[#7aa2f7]' : 'text-[#565f89] hover:text-[#c0caf5]'
               }`}
               aria-label="Buscar"
             >
-              <Search className="h-5 w-5" />
+              <Search className="h-4 w-4" />
             </button>
             <button
               type="button"
               onClick={() => setHideDone((h) => !h)}
-              className={`rounded-xl p-2 transition ${
-                hideDone ? 'bg-[#7aa2f7]/20 text-[#7aa2f7]' : 'text-[#a9b1d6] hover:bg-[#24283b]'
+              className={`p-1.5 transition ${
+                hideDone ? 'text-[#7aa2f7]' : 'text-[#565f89] hover:text-[#c0caf5]'
               }`}
               aria-label={hideDone ? 'Mostrar completadas' : 'Ocultar completadas'}
             >
-              {hideDone ? <EyeOff className="h-5 w-5" /> : <Eye className="h-5 w-5" />}
+              {hideDone ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
             </button>
             <button
               type="button"
               onClick={() => void flushQueue()}
               disabled={syncState === 'syncing'}
-              className="rounded-xl p-2 text-[#a9b1d6] hover:bg-[#24283b] disabled:opacity-50"
+              className="p-1.5 text-[#565f89] hover:text-[#c0caf5] disabled:opacity-40"
               aria-label="Sincronizar"
             >
               <RefreshCw
-                className={`h-5 w-5 ${syncState === 'syncing' ? 'animate-spin text-[#e0af68]' : ''}`}
+                className={`h-4 w-4 ${syncState === 'syncing' ? 'animate-spin text-[#7aa2f7]' : ''}`}
               />
             </button>
             <button
               type="button"
               onClick={() => setShowSettings(true)}
-              className="rounded-xl p-2 text-[#a9b1d6] hover:bg-[#24283b]"
+              className="p-1.5 text-[#565f89] hover:text-[#c0caf5]"
               aria-label="Ajustes"
             >
-              <Settings className="h-5 w-5" />
+              <Settings className="h-4 w-4" />
             </button>
           </div>
         </div>
 
-        {/* Search input */}
+        {/* Metrics + 2px terminal progress line */}
+        <div className="px-3.5 pb-2">
+          <div className="mb-1.5 flex items-center justify-between text-[11px] text-[#565f89]">
+            <span>
+              <span className="text-[#c0caf5]">{pendingCount}</span> open ·{' '}
+              <span className="text-[#9ece6a]">{doneCount}</span> done
+            </span>
+            <span>{progressPct}%</span>
+          </div>
+          <div className="h-[2px] w-full bg-[#1f2335]">
+            <div
+              className="h-full bg-[#9ece6a] transition-all duration-300"
+              style={{ width: `${progressPct}%` }}
+            />
+          </div>
+        </div>
+
+        {/* Search prompt */}
         {showSearch && (
-          <div className="mt-2.5 flex items-center gap-2 rounded-xl border border-[#414868] bg-[#24283b] px-3 py-2">
-            <Search className="h-4 w-4 text-[#565f89]" />
+          <div className="flex items-center gap-2 border-t border-[#292e42] bg-[#16161e] px-3.5 py-2">
+            <span className="text-xs font-bold text-[#7aa2f7]">/</span>
             <input
               type="text"
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
-              placeholder="Filtrar tareas..."
+              placeholder="filtrar tareas..."
               autoFocus
-              className="w-full bg-transparent text-sm text-[#c0caf5] placeholder-[#565f89] focus:outline-none"
+              className="w-full bg-transparent text-xs text-[#c0caf5] placeholder-[#414868] focus:outline-none"
             />
             {filter && (
               <button
                 type="button"
                 onClick={() => setFilter('')}
-                className="text-[#a9b1d6]"
+                className="text-[#565f89] hover:text-[#c0caf5]"
                 aria-label="Limpiar búsqueda"
               >
-                <X className="h-4 w-4" />
+                <X className="h-3.5 w-3.5" />
               </button>
             )}
           </div>
         )}
 
-        {/* Section filter pills */}
+        {/* tmux / Neovim buffer-style section tabs */}
         {sections.length > 1 && (
-          <div className="mt-2.5 flex gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none]">
+          <div className="flex overflow-x-auto border-t border-[#1f2335] px-2 [scrollbar-width:none]">
             <button
               type="button"
               onClick={() => setActiveSection('__ALL__')}
-              className={`shrink-0 rounded-full px-3 py-1 text-xs font-medium transition ${
+              className={`shrink-0 border-b-2 px-3 py-2 text-[11px] font-medium tracking-wider uppercase transition ${
                 activeSection === '__ALL__'
-                  ? 'bg-[#7aa2f7] text-[#1a1b26]'
-                  : 'bg-[#24283b] text-[#a9b1d6]'
+                  ? 'border-[#7aa2f7] text-[#7aa2f7]'
+                  : 'border-transparent text-[#565f89] hover:text-[#a9b1d6]'
               }`}
             >
-              Todas
+              all
             </button>
             {sections.map((sec) => (
               <button
                 key={sec}
                 type="button"
                 onClick={() => setActiveSection(sec)}
-                className={`shrink-0 rounded-full px-3 py-1 text-xs font-medium transition ${
+                className={`shrink-0 border-b-2 px-3 py-2 text-[11px] font-medium tracking-wider uppercase transition ${
                   activeSection === sec
-                    ? 'bg-[#7aa2f7] text-[#1a1b26]'
-                    : 'bg-[#24283b] text-[#a9b1d6]'
+                    ? 'border-[#7aa2f7] text-[#7aa2f7]'
+                    : 'border-transparent text-[#565f89] hover:text-[#a9b1d6]'
                 }`}
               >
                 {sec}
@@ -426,184 +445,259 @@ export function App() {
           </div>
         )}
 
-        {/* Sync status pill */}
+        {/* Error / offline banner */}
         {(syncState === 'error' || !isOnline || syncState === 'offline') && (
           <div
-            className={`mt-2 flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs ${
+            className={`border-t px-3.5 py-1.5 text-[11px] ${
               syncState === 'error'
-                ? 'bg-[#f7768e]/15 text-[#f7768e]'
-                : 'bg-[#e0af68]/15 text-[#e0af68]'
+                ? 'border-[#f7768e]/30 bg-[#f7768e]/10 text-[#f7768e]'
+                : 'border-[#e0af68]/30 bg-[#e0af68]/10 text-[#e0af68]'
             }`}
           >
-            {syncState === 'error' ? (
-              <Cloud className="h-3.5 w-3.5 shrink-0" />
-            ) : (
-              <CloudOff className="h-3.5 w-3.5 shrink-0" />
-            )}
-            <span className="truncate">
-              {syncState === 'error'
-                ? syncError
-                : 'Sin conexión — tus cambios se sincronizarán al volver online'}
-            </span>
+            {syncState === 'error'
+              ? `ERR: ${syncError}`
+              : 'OFFLINE: cambios en cola local, se sincronizarán al volver'}
           </div>
         )}
       </header>
 
-      {/* Main Task List */}
+      {/* Main Terminal List */}
       <main className="flex-1 px-3 py-3 pb-28">
         {groupedTasks.length === 0 ? (
-          <div className="mt-14 text-center">
-            <p className="text-sm text-[#565f89]">
-              {syncState === 'syncing'
-                ? 'Cargando tareas desde GitHub...'
-                : 'No hay tareas para mostrar.'}
-            </p>
+          <div className="mt-12 border border-dashed border-[#292e42] p-6 text-center text-xs text-[#565f89]">
+            {syncState === 'syncing' ? '↻ sincronizando con github...' : '— sin tareas —'}
           </div>
         ) : (
-          <div className="space-y-5">
-            {groupedTasks.map((group) => (
-              <section key={group.section || '__root__'}>
-                {group.section && (
-                  <h2 className="mb-2 px-1 text-xs font-bold tracking-wider text-[#e0af68] uppercase">
-                    {group.section}
-                  </h2>
-                )}
-                <ul className="space-y-1.5">
-                  {group.items.map((task) => {
-                    const indentLevel = Math.min(
-                      3,
-                      Math.floor(task.indent.replace(/\t/g, '  ').length / 2)
-                    );
-                    const isEditing = editingLine === task.lineIndex;
+          <div className="space-y-4">
+            {groupedTasks.map((group) => {
+              const groupPending = group.items.filter((i) => !i.done).length;
+              return (
+                <section
+                  key={group.section || '__root__'}
+                  className="border border-[#292e42] bg-[#131520]"
+                >
+                  {/* Section header bar */}
+                  {group.section && (
+                    <div className="flex items-center justify-between border-b border-[#292e42] bg-[#161826] px-3 py-1.5">
+                      <span className="text-[11px] font-semibold tracking-wider text-[#e0af68] uppercase">
+                        # {group.section}
+                      </span>
+                      <span className="text-[10px] text-[#565f89]">
+                        {groupPending}/{group.items.length}
+                      </span>
+                    </div>
+                  )}
 
-                    return (
-                      <li
-                        key={`${task.lineIndex}-${task.text}`}
-                        style={{ marginLeft: `${indentLevel * 18}px` }}
-                        className="flex items-start gap-2.5 rounded-2xl border border-[#292e42] bg-[#24283b]/80 px-3 py-3 transition active:bg-[#292e42]"
-                      >
-                        {/* Touch-friendly Checkbox */}
-                        <button
-                          type="button"
-                          onClick={() => handleToggle(task)}
-                          aria-label={task.done ? 'Desmarcar tarea' : 'Completar tarea'}
-                          className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border-2 transition ${
-                            task.done
-                              ? 'border-[#9ece6a] bg-[#9ece6a] text-[#1a1b26]'
-                              : 'border-[#7aa2f7] bg-transparent'
+                  {/* Crisp divided task rows */}
+                  <ul className="divide-y divide-[#1f2335]">
+                    {group.items.map((task, idx) => {
+                      const indentLevel = Math.min(
+                        3,
+                        Math.floor(task.indent.replace(/\t/g, '  ').length / 2)
+                      );
+                      const nextTask = group.items[idx + 1];
+                      const nextIndent = nextTask
+                        ? Math.min(3, Math.floor(nextTask.indent.replace(/\t/g, '  ').length / 2))
+                        : 0;
+                      const isLastChild = indentLevel > 0 && nextIndent < indentLevel;
+
+                      const isEditing = editingLine === task.lineIndex;
+                      const display = parseTaskDisplay(task.text, task.done);
+
+                      return (
+                        <li
+                          key={`${task.lineIndex}-${task.text}`}
+                          className={`group flex items-start gap-2 px-3 py-2.5 transition-colors active:bg-[#1f2335] ${
+                            task.done ? 'bg-[#0f111a]/40' : ''
                           }`}
                         >
-                          {task.done && <Check className="h-4 w-4 stroke-[3]" />}
-                        </button>
+                          {/* Tree branch connector for subtasks */}
+                          {indentLevel > 0 && (
+                            <span
+                              style={{ paddingLeft: `${(indentLevel - 1) * 14}px` }}
+                              className="mt-0.5 select-none text-xs text-[#3b4261]"
+                            >
+                              {isLastChild ? '└─' : '├─'}
+                            </span>
+                          )}
 
-                        {/* Task Text or Inline Editor */}
-                        {isEditing ? (
-                          <div className="flex flex-1 flex-col gap-2">
-                            <input
-                              type="text"
-                              value={editingText}
-                              onChange={(e) => setEditingText(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') commitEdit(task);
-                                if (e.key === 'Escape') setEditingLine(null);
-                              }}
-                              autoFocus
-                              className="w-full rounded-lg border border-[#7aa2f7] bg-[#1a1b26] px-2.5 py-1.5 text-sm text-[#c0caf5] focus:outline-none"
-                            />
-                            <div className="flex items-center justify-between">
-                              <button
-                                type="button"
-                                onClick={() => handleDelete(task)}
-                                className="flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-[#f7768e] hover:bg-[#f7768e]/15"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                                Eliminar
-                              </button>
-                              <div className="flex gap-1.5">
+                          {/* Terminal monospace checkbox [ ] / [x] with generous tap target */}
+                          <button
+                            type="button"
+                            onClick={() => handleToggle(task)}
+                            aria-label={task.done ? 'Desmarcar tarea' : 'Completar tarea'}
+                            className={`-ml-1 shrink-0 px-1 py-0.5 text-sm font-bold tracking-tight transition ${
+                              task.done ? 'text-[#9ece6a]' : 'text-[#7aa2f7]'
+                            }`}
+                          >
+                            {task.done ? '[✓]' : '[ ]'}
+                          </button>
+
+                          {/* Task text or inline editor */}
+                          {isEditing ? (
+                            <div className="flex flex-1 flex-col gap-2 py-0.5">
+                              <input
+                                type="text"
+                                value={editingText}
+                                onChange={(e) => setEditingText(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') commitEdit(task);
+                                  if (e.key === 'Escape') setEditingLine(null);
+                                }}
+                                autoFocus
+                                className="w-full border border-[#7aa2f7] bg-[#0f111a] px-2 py-1.5 text-xs text-[#c0caf5] focus:outline-none"
+                              />
+                              <div className="flex items-center justify-between text-[11px]">
                                 <button
                                   type="button"
-                                  onClick={() => setEditingLine(null)}
-                                  className="rounded-lg px-2.5 py-1 text-xs text-[#a9b1d6] hover:bg-[#414868]/40"
+                                  onClick={() => handleDelete(task)}
+                                  className="flex items-center gap-1 border border-[#f7768e]/40 px-2 py-1 text-[#f7768e] active:bg-[#f7768e]/20"
                                 >
-                                  Cancelar
+                                  <Trash2 className="h-3 w-3" />
+                                  del
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() => commitEdit(task)}
-                                  className="rounded-lg bg-[#7aa2f7] px-3 py-1 text-xs font-semibold text-[#1a1b26]"
-                                >
-                                  Guardar
-                                </button>
+                                <div className="flex gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingLine(null)}
+                                    className="border border-[#292e42] px-2 py-1 text-[#787c99]"
+                                  >
+                                    esc
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => commitEdit(task)}
+                                    className="border border-[#7aa2f7] bg-[#7aa2f7]/15 px-2.5 py-1 font-semibold text-[#7aa2f7]"
+                                  >
+                                    save
+                                  </button>
+                                </div>
                               </div>
                             </div>
-                          </div>
-                        ) : (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => handleToggle(task)}
-                              className={`flex-1 text-left text-[15px] leading-snug break-words ${
-                                task.done ? 'text-[#565f89] line-through' : 'text-[#c0caf5]'
-                              }`}
-                            >
-                              {task.text}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => startEdit(task)}
-                              className="rounded-lg p-1.5 text-[#565f89] hover:bg-[#414868]/40 hover:text-[#a9b1d6]"
-                              aria-label="Editar tarea"
-                            >
-                              <Pencil className="h-4 w-4" />
-                            </button>
-                          </>
-                        )}
-                      </li>
-                    );
-                  })}
-                </ul>
-              </section>
-            ))}
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleToggle(task)}
+                                className="min-w-0 flex-1 py-0.5 text-left"
+                              >
+                                <div
+                                  className={`text-[13px] leading-snug break-words ${
+                                    task.done ? 'text-[#565f89] line-through' : 'text-[#c0caf5]'
+                                  }`}
+                                >
+                                  {display.segments.map((seg, i) =>
+                                    seg.bold ? (
+                                      <strong
+                                        key={i}
+                                        className={
+                                          task.done
+                                            ? 'font-semibold text-[#565f89]'
+                                            : 'font-bold text-[#e2e8f0]'
+                                        }
+                                      >
+                                        {seg.text}
+                                      </strong>
+                                    ) : (
+                                      <span key={i}>{seg.text}</span>
+                                    )
+                                  )}
+                                </div>
+
+                                {/* Clean terminal metadata badges */}
+                                {(display.dueDate ||
+                                  display.recurrence ||
+                                  display.doneDate ||
+                                  display.tags.length > 0) && (
+                                  <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
+                                    {display.dueDate && (
+                                      <span
+                                        className={`border px-1.5 py-0.5 ${
+                                          display.isOverdue
+                                            ? 'border-[#f7768e]/50 bg-[#f7768e]/10 text-[#f7768e]'
+                                            : 'border-[#7aa2f7]/40 bg-[#7aa2f7]/10 text-[#7aa2f7]'
+                                        }`}
+                                      >
+                                        due:{display.dueDate}
+                                      </span>
+                                    )}
+                                    {display.recurrence && (
+                                      <span className="border border-[#bb9af7]/40 bg-[#bb9af7]/10 px-1.5 py-0.5 text-[#bb9af7]">
+                                        ↻ {display.recurrence}
+                                      </span>
+                                    )}
+                                    {display.doneDate && (
+                                      <span className="text-[#565f89]">
+                                        ✓ {display.doneDate}
+                                      </span>
+                                    )}
+                                    {display.tags.map((tag) => (
+                                      <span key={tag} className="text-[#7dcfff]">
+                                        {tag}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => startEdit(task)}
+                                className="shrink-0 p-1 text-[#3b4261] hover:text-[#a9b1d6] active:text-[#7aa2f7]"
+                                aria-label="Editar tarea"
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                              </button>
+                            </>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </section>
+              );
+            })}
           </div>
         )}
       </main>
 
-      {/* Fixed Bottom Quick-Add Bar */}
+      {/* Fixed Bottom Neovim-style Command Prompt */}
       <form
         onSubmit={handleAdd}
-        className="safe-bottom fixed inset-x-0 bottom-0 z-20 mx-auto max-w-xl border-t border-[#292e42] bg-[#1a1b26]/95 px-3 pt-2.5 backdrop-blur-md"
+        className="safe-bottom fixed inset-x-0 bottom-0 z-20 mx-auto max-w-xl border-t border-[#292e42] bg-[#0f111a]/95 px-3 pt-2 backdrop-blur-sm"
       >
         {sections.length > 0 && activeSection === '__ALL__' && (
-          <div className="mb-1.5 flex items-center gap-1.5 text-[11px] text-[#a9b1d6]">
-            <span>Añadir en:</span>
+          <div className="mb-1.5 flex items-center gap-2 text-[10px] text-[#565f89]">
+            <span>target:</span>
             <select
               value={newTaskSection}
               onChange={(e) => setNewTaskSection(e.target.value)}
-              className="rounded-md bg-[#24283b] px-2 py-0.5 text-xs font-medium text-[#e0af68] focus:outline-none"
+              className="border border-[#292e42] bg-[#16161e] px-1.5 py-0.5 text-[11px] text-[#e0af68] focus:border-[#7aa2f7] focus:outline-none"
             >
               {sections.map((s) => (
                 <option key={s} value={s}>
-                  {s}
+                  # {s}
                 </option>
               ))}
             </select>
           </div>
         )}
-        <div className="flex items-center gap-2">
+        <div className="flex items-center border border-[#292e42] bg-[#16161e] focus-within:border-[#7aa2f7]">
+          <span className="pl-3 text-xs font-bold text-[#7aa2f7]">❯</span>
           <input
             type="text"
             value={newTaskText}
             onChange={(e) => setNewTaskText(e.target.value)}
-            placeholder="Añadir tarea rápida..."
-            className="flex-1 rounded-2xl border border-[#414868] bg-[#24283b] px-4 py-3 text-sm text-[#c0caf5] placeholder-[#565f89] focus:border-[#7aa2f7] focus:outline-none"
+            placeholder="nueva tarea..."
+            className="flex-1 bg-transparent px-2.5 py-2.5 text-xs text-[#c0caf5] placeholder-[#414868] focus:outline-none"
           />
           <button
             type="submit"
             disabled={!newTaskText.trim()}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#7aa2f7] text-[#1a1b26] transition active:scale-95 disabled:opacity-40"
+            className="flex h-9 items-center gap-1 border-l border-[#292e42] px-3 text-xs font-semibold text-[#7aa2f7] transition active:bg-[#7aa2f7] active:text-[#0f111a] disabled:text-[#3b4261]"
             aria-label="Añadir tarea"
           >
-            <Plus className="h-5 w-5 stroke-[2.5]" />
+            <CornerDownLeft className="h-3.5 w-3.5" />
           </button>
         </div>
       </form>
