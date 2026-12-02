@@ -1,0 +1,14 @@
+# Go binaries
+tui/obsidian-todo
+tui/obsidian-todo.exe
+tui/bin/
+
+# Node / PWA
+pwa/node_modules/
+pwa/dist/
+pwa/.vite/
+
+# OS / Editors
+.DS_Store
+Thumbs.db
+*.swp
