@@ -294,6 +294,29 @@ export function rescheduleTaskText(
 }
 
 /**
+ * Reverts a recurring task's due date back to today (`@YYYY-MM-DD` or `📅 YYYY-MM-DD`),
+ * preserving whichever format the task uses, or appending `@YYYY-MM-DD` if none.
+ */
+export function revertTaskDueToToday(
+  taskText: string,
+  todayStr: string = todayIso()
+): string {
+  let cleaned = taskText.replace(DONE_DATE_RE, '').trim();
+
+  if (COMPACT_DUE_RE.test(cleaned)) {
+    cleaned = cleaned.replace(COMPACT_DUE_RE, (m) =>
+      /^\s/.test(m) ? `${m[0]}@${todayStr}` : `@${todayStr}`
+    );
+  } else if (LEGACY_DUE_RE.test(cleaned)) {
+    cleaned = cleaned.replace(LEGACY_DUE_RE, `📅 ${todayStr}`);
+  } else {
+    cleaned = `${cleaned} @${todayStr}`;
+  }
+
+  return cleaned;
+}
+
+/**
  * Builds a clean compact recurring task line from title + rule (e.g. `w:mon,thu` or `m:15`).
  */
 export function buildCompactRecurringTask(

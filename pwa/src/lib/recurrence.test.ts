@@ -7,6 +7,7 @@ import {
   getLastResetDate,
   rescheduleTaskText,
   resetRoutinesContent,
+  revertTaskDueToToday,
 } from './recurrence';
 
 describe('Compact & Legacy Recurrence Engine', () => {
@@ -52,6 +53,21 @@ describe('Compact & Legacy Recurrence Engine', () => {
     expect(getLastResetDate(resetContent)).toBe('2026-12-02');
     expect(deriveSiblingPath('00_System/_ToDo.md', '_Recurrentes.md')).toBe(
       '00_System/_Recurrentes.md'
+    );
+  });
+
+  it('reverts recurring task due date back to today across compact, legacy, and dateless formats', () => {
+    expect(revertTaskDueToToday('Finanzas semanales @w:mon @2026-12-07', '2026-12-02')).toBe(
+      'Finanzas semanales @w:mon @2026-12-02'
+    );
+    expect(
+      revertTaskDueToToday(
+        '**Finanzas semanales** 🔁 every week on Monday 📅 2026-12-07',
+        '2026-12-02'
+      )
+    ).toBe('**Finanzas semanales** 🔁 every week on Monday 📅 2026-12-02');
+    expect(revertTaskDueToToday('Revisar backups @every:14d', '2026-12-02')).toBe(
+      'Revisar backups @every:14d @2026-12-02'
     );
   });
 });

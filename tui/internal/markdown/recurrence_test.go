@@ -51,3 +51,36 @@ func TestRecurrenceAndRoutineReset(t *testing.T) {
 		t.Fatalf("unexpected reset content:\n%s", res.ResetContent)
 	}
 }
+
+func TestIsProximamenteSection(t *testing.T) {
+	cases := []struct {
+		in   string
+		want bool
+	}{
+		{"Próximamente", true},
+		{"próximamente", true},
+		{"PRÓXIMAMENTE", true},
+		{"proximamente", true},
+		{"  Proximamente  ", true},
+		{"Hoy", false},
+		{"Inbox", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := IsProximamenteSection(tc.in); got != tc.want {
+			t.Fatalf("IsProximamenteSection(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestRevertTaskDueToToday(t *testing.T) {
+	if got := RevertTaskDueToToday("Finanzas semanales @w:mon @2026-12-07", "2026-12-02"); got != "Finanzas semanales @w:mon @2026-12-02" {
+		t.Fatalf("unexpected compact revert: %q", got)
+	}
+	if got := RevertTaskDueToToday("**Finanzas** 🔁 every week 📅 2026-12-07", "2026-12-02"); got != "**Finanzas** 🔁 every week 📅 2026-12-02" {
+		t.Fatalf("unexpected legacy revert: %q", got)
+	}
+	if got := RevertTaskDueToToday("Regar plantas @every:3d", "2026-12-02"); got != "Regar plantas @every:3d @2026-12-02" {
+		t.Fatalf("unexpected append revert: %q", got)
+	}
+}

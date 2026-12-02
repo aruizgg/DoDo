@@ -97,6 +97,7 @@ type tabID int
 
 const (
 	tabHoy tabID = iota
+	tabProximamente
 	tabRutinas
 	tabRecurrentes
 	tabTodo
@@ -528,7 +529,21 @@ func (m Model) visibleRows() []visibleRow {
 			}
 		}
 		appendTasks(docRoutines, m.docs[docRoutines].doc.Tasks(), colorCyan, "RUTINA DIARIA")
-		appendTasks(docTodo, m.docs[docTodo].doc.Tasks(), colorYellow, "TODO")
+		todoToday := make([]markdown.TaskItem, 0)
+		for _, t := range m.docs[docTodo].doc.Tasks() {
+			if !markdown.IsProximamenteSection(t.Section) {
+				todoToday = append(todoToday, t)
+			}
+		}
+		appendTasks(docTodo, todoToday, colorYellow, "TODO")
+	case tabProximamente:
+		proxItems := make([]markdown.TaskItem, 0)
+		for _, t := range m.docs[docTodo].doc.Tasks() {
+			if markdown.IsProximamenteSection(t.Section) {
+				proxItems = append(proxItems, t)
+			}
+		}
+		appendTasks(docTodo, proxItems, colorYellow, "PRÓXIMAMENTE")
 	case tabRutinas:
 		appendTasks(docRoutines, m.docs[docRoutines].doc.Tasks(), colorCyan, "RUTINA DIARIA")
 	case tabRecurrentes:
@@ -772,22 +787,25 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.tab = tabHoy
 		m.cursor = 0
 	case "2":
-		m.tab = tabRutinas
+		m.tab = tabProximamente
 		m.cursor = 0
 	case "3":
-		m.tab = tabRecurrentes
+		m.tab = tabRutinas
 		m.cursor = 0
 	case "4":
-		m.tab = tabTodo
+		m.tab = tabRecurrentes
 		m.cursor = 0
 	case "5":
+		m.tab = tabTodo
+		m.cursor = 0
+	case "6":
 		m.tab = tabLog
 		m.cursor = 0
 	case "tab":
-		m.tab = (m.tab + 1) % 5
+		m.tab = (m.tab + 1) % 6
 		m.cursor = 0
 	case "shift+tab":
-		m.tab = (m.tab + 4) % 5
+		m.tab = (m.tab + 5) % 6
 		m.cursor = 0
 	case "j", "down":
 		if m.cursor < len(vis)-1 {
@@ -808,8 +826,17 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			row := vis[m.cursor]
 			if row.key == docRecurring && !row.item.Done {
 				today := markdown.TodayISO()
-				nextText, nextDue := markdown.RescheduleTaskText(row.item.Text, today)
 				cleanTitle := markdown.CleanTaskTitle(row.item.Text)
+				if m.tab == tabRecurrentes && !markdown.IsTaskDueOrOverdue(row.item.Text, today) {
+					revertedText := markdown.RevertTaskDueToToday(row.item.Text, today)
+					toast := fmt.Sprintf("↺ %s → devuelta a Hoy", cleanTitle)
+					return m, m.queueOp(docRecurring, markdown.Op{
+						Kind:    markdown.OpEdit,
+						Target:  row.item.Ref(),
+						NewText: revertedText,
+					}, "", toast)
+				}
+				nextText, nextDue := markdown.RescheduleTaskText(row.item.Text, today)
 				logEntry := fmt.Sprintf("- %s | recurrente: %s (próxima: %s)", today, cleanTitle, nextDue)
 				toast := fmt.Sprintf("✓ %s → próxima: %s", cleanTitle, nextDue)
 				return m, m.queueOp(docRecurring, markdown.Op{
@@ -830,6 +857,8 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.addAfter = nil
 		switch m.tab {
+		case tabProximamente:
+			m.addDocKey = docTodo
 		case tabRutinas:
 			m.addDocKey = docRoutines
 		case tabRecurrentes:
@@ -841,7 +870,15 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.addSection = ""
-		if len(vis) > 0 && m.cursor < len(vis) && vis[m.cursor].key == m.addDocKey {
+		if m.tab == tabProximamente {
+			m.addSection = "Próximamente"
+			for _, sec := range m.docs[docTodo].doc.Sections() {
+				if markdown.IsProximamenteSection(sec) {
+					m.addSection = sec
+					break
+				}
+			}
+		} else if len(vis) > 0 && m.cursor < len(vis) && vis[m.cursor].key == m.addDocKey {
 			m.addSection = vis[m.cursor].item.Section
 		} else if secs := m.docs[m.addDocKey].doc.Sections(); len(secs) > 0 {
 			m.addSection = secs[0]
@@ -1255,10 +1292,11 @@ func (m Model) View() string {
 		label string
 	}{
 		{tabHoy, "1:HOY"},
-		{tabRutinas, "2:RUTINAS"},
-		{tabRecurrentes, "3:RECURRENTES"},
-		{tabTodo, "4:TODO"},
-		{tabLog, "5:LOG"},
+		{tabProximamente, "2:PRÓX"},
+		{tabRutinas, "3:RUTINAS"},
+		{tabRecurrentes, "4:RECURRENTES"},
+		{tabTodo, "5:TODO"},
+		{tabLog, "6:LOG"},
 	}
 	var tabParts []string
 	for _, tl := range tabLabels {
@@ -1331,7 +1369,11 @@ func (m Model) View() string {
 
 			var box string
 			if r.key == docRecurring {
-				box = checkRecStyle.Render("[↻]")
+				if !markdown.IsTaskDueOrOverdue(r.item.Text, today) {
+					box = checkDoneStyle.Render("[✓]")
+				} else {
+					box = checkRecStyle.Render("[↻]")
+				}
 			} else if r.item.Done {
 				box = checkDoneStyle.Render("[✓]")
 			} else {
@@ -1396,7 +1438,7 @@ func (m Model) View() string {
 		b.WriteString(mutedStyle.Render("○ Listo") + "\n")
 	}
 
-	b.WriteString(mutedStyle.Render("1-5 vistas · j/k mover · space marcar · a añadir · s sub · z plegar · >/< indent · e editar · d borrar · q salir"))
+	b.WriteString(mutedStyle.Render("1-6 vistas · j/k mover · space marcar · a añadir · s sub · z plegar · >/< indent · e editar · d borrar · q salir"))
 	return "\n" + b.String() + "\n"
 }
 

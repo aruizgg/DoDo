@@ -125,6 +125,11 @@ func IsTaskDueOrOverdue(text, today string) bool {
 	return due <= today
 }
 
+func IsProximamenteSection(section string) bool {
+	s := strings.ToLower(strings.TrimSpace(section))
+	return s == "próximamente" || s == "proximamente"
+}
+
 func CleanTaskTitle(text string) string {
 	s := compactDueRe.ReplaceAllString(text, " ")
 	s = compactRuleRe.ReplaceAllString(s, " ")
@@ -322,6 +327,29 @@ func RescheduleTaskText(taskText, todayStr string) (string, string) {
 		cleaned = cleaned + " @" + nextDue
 	}
 	return strings.TrimSpace(cleaned), nextDue
+}
+
+func RevertTaskDueToToday(taskText, todayStr string) string {
+	cleaned := strings.TrimSpace(doneDateRe.ReplaceAllString(taskText, ""))
+
+	if compactDueRe.MatchString(cleaned) {
+		cleaned = compactDueRe.ReplaceAllStringFunc(cleaned, func(match string) string {
+			lead := ""
+			trail := ""
+			if strings.HasPrefix(match, " ") {
+				lead = " "
+			}
+			if strings.HasSuffix(match, " ") {
+				trail = " "
+			}
+			return lead + "@" + todayStr + trail
+		})
+	} else if legacyDueRe.MatchString(cleaned) {
+		cleaned = legacyDueRe.ReplaceAllString(cleaned, "📅 "+todayStr)
+	} else {
+		cleaned = cleaned + " @" + todayStr
+	}
+	return strings.TrimSpace(cleaned)
 }
 
 func GetLastResetDate(content string) string {

@@ -35,6 +35,7 @@ import {
   isTaskDueOrOverdue,
   rescheduleTaskText,
   resetRoutinesContent,
+  revertTaskDueToToday,
   setLastResetDate,
   todayIso,
 } from './lib/recurrence';
@@ -54,8 +55,27 @@ import {
 import { parseTaskDisplay } from './lib/taskDisplay';
 
 type SyncState = 'idle' | 'syncing' | 'synced' | 'offline' | 'error';
-type ActiveTab = 'hoy' | 'rutinas' | 'recurrentes' | 'todo' | 'log';
+type ActiveTab = 'hoy' | 'proximamente' | 'rutinas' | 'recurrentes' | 'todo' | 'log';
 type EditableDocKey = 'todo' | 'routines' | 'recurring';
+
+function isProximamenteSection(section: string): boolean {
+  return (
+    section
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .trim()
+      .toLowerCase() === 'proximamente'
+  );
+}
+
+interface PendingRecurringCompletion {
+  task: TaskItem;
+  taskKey: string;
+  titleClean: string;
+  nextText: string;
+  nextDue: string;
+  today: string;
+}
 
 const DEFAULT_ROUTINES_TEMPLATE = `---\nlast_reset: ${todayIso()}\n---\n\n## Rutina Diaria\n`;
 const DEFAULT_RECURRING_TEMPLATE = `## Semanales\n\n## Mensuales\n`;
@@ -78,6 +98,8 @@ export function App() {
   const [syncState, setSyncState] = useState<SyncState>('idle');
   const [syncError, setSyncError] = useState<string>('');
   const [toast, setToast] = useState<string>('');
+  const [pendingRecurringUndo, setPendingRecurringUndo] =
+    useState<PendingRecurringCompletion | null>(null);
   const [isOnline, setIsOnline] = useState<boolean>(() => navigator.onLine);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('hoy');
@@ -109,6 +131,8 @@ export function App() {
   });
   const debounceTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const pendingRecurringRef = useRef<PendingRecurringCompletion | null>(null);
+  const pendingRecurringTimerRef = useRef<number | null>(null);
 
   const cacheRef = useRef<MultiCache>(cache);
   const queuesRef = useRef<MultiQueue>(queues);
@@ -397,27 +421,23 @@ export function App() {
     [flushAll]
   );
 
-  // Toggling a task:
-  // - In `_Recurrentes.md`: auto-reschedules 📅 to next cycle + logs completion in `_Log.md`!
-  // - In `_ToDo.md` / `_Rutinas.md`: normal toggle
-  const handleToggle = (docKey: EditableDocKey, task: TaskItem) => {
-    if (docKey === 'recurring' && !task.done) {
-      const today = todayIso();
-      const { nextText, nextDue } = rescheduleTaskText(task.text, today);
+  const commitPendingRecurring = useCallback(
+    (pending: PendingRecurringCompletion) => {
+      if (pendingRecurringTimerRef.current) {
+        window.clearTimeout(pendingRecurringTimerRef.current);
+        pendingRecurringTimerRef.current = null;
+      }
+      pendingRecurringRef.current = null;
+      setPendingRecurringUndo(null);
+
       enqueueOp('recurring', {
         kind: 'edit',
-        target: taskToRef(task),
-        newText: nextText,
+        target: taskToRef(pending.task),
+        newText: pending.nextText,
       });
 
-      const titleClean = parseTaskDisplay(task.text, false)
-        .segments.map((s) => s.text)
-        .join('')
-        .trim();
-      showToast(`✓ ${titleClean} → próxima: ${nextDue}`);
-
       if (navigator.onLine && isConfigValid(cfg)) {
-        const entry = `- ${today} | recurrente: ${titleClean} (próxima: ${nextDue})`;
+        const entry = `- ${pending.today} | recurrente: ${pending.titleClean} (próxima: ${pending.nextDue})`;
         void prependLogEntry(cfg, paths.log, entry)
           .then((logFile) => {
             etagsRef.current.log = undefined;
@@ -426,6 +446,76 @@ export function App() {
           .catch(() => {
             // non-blocking log write
           });
+      }
+    },
+    [cfg, enqueueOp, paths.log, updateCacheEntry]
+  );
+
+  const cancelPendingRecurring = useCallback(() => {
+    if (pendingRecurringTimerRef.current) {
+      window.clearTimeout(pendingRecurringTimerRef.current);
+      pendingRecurringTimerRef.current = null;
+    }
+    pendingRecurringRef.current = null;
+    setPendingRecurringUndo(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (pendingRecurringTimerRef.current) {
+        window.clearTimeout(pendingRecurringTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Toggling a task:
+  // - In `_Recurrentes.md`:
+  //   - Due/overdue: stages a 3-second undoable reschedule + `_Log.md` write
+  //   - Already in schedule (`dueDate > today`): reverts due date back to today
+  // - In `_ToDo.md` / `_Rutinas.md`: normal toggle
+  const handleToggle = (docKey: EditableDocKey, task: TaskItem) => {
+    if (docKey === 'recurring' && !task.done) {
+      const today = todayIso();
+      const taskKey = `${task.section}:${task.text}:${task.occurrence}`;
+
+      if (pendingRecurringRef.current?.taskKey === taskKey) {
+        return;
+      }
+
+      if (pendingRecurringRef.current) {
+        commitPendingRecurring(pendingRecurringRef.current);
+      }
+
+      const titleClean = parseTaskDisplay(task.text, false)
+        .segments.map((s) => s.text)
+        .join('')
+        .trim();
+
+      if (isTaskDueOrOverdue(task.text, today)) {
+        const { nextText, nextDue } = rescheduleTaskText(task.text, today);
+        const pending: PendingRecurringCompletion = {
+          task,
+          taskKey,
+          titleClean,
+          nextText,
+          nextDue,
+          today,
+        };
+        pendingRecurringRef.current = pending;
+        setPendingRecurringUndo(pending);
+        pendingRecurringTimerRef.current = window.setTimeout(() => {
+          if (pendingRecurringRef.current?.taskKey === taskKey) {
+            commitPendingRecurring(pending);
+          }
+        }, 3000);
+      } else {
+        const revertedText = revertTaskDueToToday(task.text, today);
+        enqueueOp('recurring', {
+          kind: 'edit',
+          target: taskToRef(task),
+          newText: revertedText,
+        });
+        showToast(`↺ ${titleClean} → devuelta a Hoy`);
       }
       return;
     }
@@ -437,26 +527,46 @@ export function App() {
     });
   };
 
-  // Sync quick-add target doc with active tab
+  const proximamenteSectionName = useMemo(
+    () => todoDoc.sections().find((s) => isProximamenteSection(s)) || 'Próximamente',
+    [todoDoc]
+  );
+
+  // Sync quick-add target doc & section with active tab
   useEffect(() => {
-    if (activeTab === 'rutinas') setNewTargetDoc('routines');
-    else if (activeTab === 'recurrentes') setNewTargetDoc('recurring');
-    else if (activeTab === 'todo' || activeTab === 'hoy') setNewTargetDoc('todo');
-  }, [activeTab]);
+    if (activeTab === 'rutinas') {
+      setNewTargetDoc('routines');
+    } else if (activeTab === 'recurrentes') {
+      setNewTargetDoc('recurring');
+    } else if (activeTab === 'proximamente') {
+      setNewTargetDoc('todo');
+      setNewTargetSection(proximamenteSectionName);
+    } else if (activeTab === 'todo' || activeTab === 'hoy') {
+      setNewTargetDoc('todo');
+    }
+  }, [activeTab, proximamenteSectionName]);
 
   const targetSections = useMemo(() => {
     if (newTargetDoc === 'routines') return routinesDoc.sections();
     if (newTargetDoc === 'recurring') return recurringDoc.sections();
-    return todoDoc.sections();
-  }, [newTargetDoc, routinesDoc, recurringDoc, todoDoc]);
+    const secs = todoDoc.sections();
+    if (activeTab === 'proximamente' && !secs.some((s) => isProximamenteSection(s))) {
+      return [...secs, 'Próximamente'];
+    }
+    return secs;
+  }, [activeTab, newTargetDoc, routinesDoc, recurringDoc, todoDoc]);
 
   useEffect(() => {
     if (targetSections.length > 0 && !targetSections.includes(newTargetSection)) {
-      setNewTargetSection(targetSections[0]);
+      if (activeTab === 'proximamente' && newTargetDoc === 'todo') {
+        setNewTargetSection(proximamenteSectionName);
+      } else {
+        setNewTargetSection(targetSections[0]);
+      }
     } else if (targetSections.length === 0) {
       setNewTargetSection('');
     }
-  }, [targetSections, newTargetSection]);
+  }, [activeTab, newTargetDoc, proximamenteSectionName, targetSections, newTargetSection]);
 
   const handleAdd = (e: React.FormEvent) => {
     e.preventDefault();
@@ -610,10 +720,17 @@ export function App() {
     };
 
     if (activeTab === 'hoy') {
-      // 1. Due or overdue recurring tasks
-      const dueRecurring = recurringDoc
-        .tasks()
-        .filter((t) => isTaskDueOrOverdue(t.text, today));
+      // 1. Due or overdue recurring tasks (hide any task currently staged for 3s undo)
+      const dueRecurring = recurringDoc.tasks().filter((t) => {
+        if (!isTaskDueOrOverdue(t.text, today)) return false;
+        if (
+          pendingRecurringUndo &&
+          `${t.section}:${t.text}:${t.occurrence}` === pendingRecurringUndo.taskKey
+        ) {
+          return false;
+        }
+        return true;
+      });
       const filteredDue = filterTasks(dueRecurring);
       if (filteredDue.length > 0) {
         groups.push({
@@ -628,8 +745,20 @@ export function App() {
       // 2. Daily routines
       pushDocSections('routines', routinesDoc.tasks(), 'text-[#7dcfff]', 'rutina diaria');
 
-      // 3. ToDo tasks
-      pushDocSections('todo', todoDoc.tasks(), 'text-[#e0af68]', 'todo');
+      // 3. ToDo tasks (excluding Próximamente)
+      pushDocSections(
+        'todo',
+        todoDoc.tasks().filter((t) => !isProximamenteSection(t.section)),
+        'text-[#e0af68]',
+        'todo'
+      );
+    } else if (activeTab === 'proximamente') {
+      pushDocSections(
+        'todo',
+        todoDoc.tasks().filter((t) => isProximamenteSection(t.section)),
+        'text-[#e0af68]',
+        'Próximamente'
+      );
     } else if (activeTab === 'rutinas') {
       pushDocSections('routines', routinesDoc.tasks(), 'text-[#7dcfff]', 'rutina diaria');
     } else if (activeTab === 'recurrentes') {
@@ -644,21 +773,46 @@ export function App() {
     }
 
     return groups;
-  }, [activeTab, filterTasks, recurringDoc, routinesDoc, today, todoDoc]);
+  }, [activeTab, filterTasks, pendingRecurringUndo, recurringDoc, routinesDoc, today, todoDoc]);
 
   // Metrics for header progress bar
   const { openCount, doneCount, progressPct } = useMemo(() => {
+    if (activeTab === 'recurrentes') {
+      const tasks = recurringDoc.tasks();
+      const done = tasks.filter(
+        (t) =>
+          !isTaskDueOrOverdue(t.text, today) ||
+          (pendingRecurringUndo !== null &&
+            `${t.section}:${t.text}:${t.occurrence}` === pendingRecurringUndo.taskKey)
+      ).length;
+      const total = tasks.length;
+      return {
+        openCount: total - done,
+        doneCount: done,
+        progressPct: total > 0 ? Math.round((done / total) * 100) : 0,
+      };
+    }
+
     const relevant =
       activeTab === 'rutinas'
         ? routinesDoc.tasks()
-        : activeTab === 'recurrentes'
-          ? recurringDoc.tasks()
+        : activeTab === 'proximamente'
+          ? todoDoc.tasks().filter((t) => isProximamenteSection(t.section))
           : activeTab === 'todo'
             ? todoDoc.tasks()
             : [
                 ...routinesDoc.tasks(),
-                ...recurringDoc.tasks().filter((t) => isTaskDueOrOverdue(t.text, today)),
-                ...todoDoc.tasks(),
+                ...recurringDoc.tasks().filter((t) => {
+                  if (!isTaskDueOrOverdue(t.text, today)) return false;
+                  if (
+                    pendingRecurringUndo &&
+                    `${t.section}:${t.text}:${t.occurrence}` === pendingRecurringUndo.taskKey
+                  ) {
+                    return false;
+                  }
+                  return true;
+                }),
+                ...todoDoc.tasks().filter((t) => !isProximamenteSection(t.section)),
               ];
     const done = relevant.filter((t) => t.done).length;
     const total = relevant.length;
@@ -667,7 +821,7 @@ export function App() {
       doneCount: done,
       progressPct: total > 0 ? Math.round((done / total) * 100) : 0,
     };
-  }, [activeTab, recurringDoc, routinesDoc, today, todoDoc]);
+  }, [activeTab, pendingRecurringUndo, recurringDoc, routinesDoc, today, todoDoc]);
 
   const totalQueued = queues.todo.length + queues.routines.length + queues.recurring.length;
 
@@ -698,6 +852,7 @@ export function App() {
 
   const tabs: { id: ActiveTab; label: string }[] = [
     { id: 'hoy', label: 'hoy' },
+    { id: 'proximamente', label: 'próximamente' },
     { id: 'rutinas', label: 'rutinas' },
     { id: 'recurrentes', label: 'recurrentes' },
     { id: 'todo', label: 'todo' },
@@ -719,7 +874,9 @@ export function App() {
                   ? '_Recurrentes.md'
                   : activeTab === 'log'
                     ? '_Log.md'
-                    : cfg.path || '_ToDo.md'}
+                    : activeTab === 'proximamente'
+                      ? 'Próximamente'
+                      : cfg.path || '_ToDo.md'}
             </h1>
             {totalQueued > 0 && (
               <span className="border border-[#e0af68]/50 bg-[#e0af68]/10 px-1.5 py-0.5 text-[10px] text-[#e0af68]">
@@ -844,6 +1001,26 @@ export function App() {
           ))}
         </div>
 
+        {/* 3-second recurring completion undo banner */}
+        {pendingRecurringUndo && (
+          <div className="flex items-center justify-between gap-2 border-t border-[#9ece6a]/50 bg-[#9ece6a]/15 px-3.5 py-2 text-[11px] text-[#9ece6a]">
+            <span className="min-w-0 truncate">
+              ✓{' '}
+              <strong className="font-semibold text-[#c0caf5]">
+                {pendingRecurringUndo.titleClean}
+              </strong>{' '}
+              → {pendingRecurringUndo.nextDue}
+            </span>
+            <button
+              type="button"
+              onClick={cancelPendingRecurring}
+              className="shrink-0 border border-[#f7768e]/60 bg-[#f7768e]/15 px-2 py-0.5 text-[10px] font-bold tracking-wider text-[#f7768e] uppercase active:bg-[#f7768e] active:text-[#0f111a]"
+            >
+              [ CANCELAR ]
+            </button>
+          </div>
+        )}
+
         {/* Toast / error / offline banner */}
         {toast && (
           <div className="border-t border-[#9ece6a]/30 bg-[#9ece6a]/10 px-3.5 py-1.5 text-[11px] text-[#9ece6a]">
@@ -898,11 +1075,13 @@ export function App() {
           <div className="mt-10 border border-dashed border-[#292e42] p-6 text-center text-xs text-[#565f89]">
             {syncState === 'syncing'
               ? '↻ sincronizando con github...'
-              : activeTab === 'rutinas'
-                ? '— _Rutinas.md vacío. Añade tus hábitos diarios abajo —'
-                : activeTab === 'recurrentes'
-                  ? '— _Recurrentes.md vacío. Ej: **Cortar pelo** 🔁 every month —'
-                  : '— sin tareas —'}
+              : activeTab === 'proximamente'
+                ? '— sin tareas en Próximamente —'
+                : activeTab === 'rutinas'
+                  ? '— _Rutinas.md vacío. Añade tus hábitos diarios abajo —'
+                  : activeTab === 'recurrentes'
+                    ? '— _Recurrentes.md vacío. Ej: **Cortar pelo** 🔁 every month —'
+                    : '— sin tareas —'}
           </div>
         ) : (
           <div className="space-y-4">
@@ -959,12 +1138,19 @@ export function App() {
                         const rowKey = `${group.docKey}:${task.lineIndex}`;
                         const isEditing = editingKey === rowKey;
                         const display = parseTaskDisplay(task.text, task.done);
+                        const recurringTaskKey = `${task.section}:${task.text}:${task.occurrence}`;
+                        const isPendingRecurring =
+                          group.docKey === 'recurring' &&
+                          pendingRecurringUndo?.taskKey === recurringTaskKey;
+                        const isRecurringInSchedule =
+                          group.docKey === 'recurring' &&
+                          (isPendingRecurring || !isTaskDueOrOverdue(task.text, today));
 
                         return (
                           <li
                             key={`${rowKey}-${task.text}`}
                             className={`group flex items-start gap-2 px-3 py-2.5 transition-colors active:bg-[#1f2335] ${
-                              task.done ? 'bg-[#0f111a]/40' : ''
+                              task.done || isRecurringInSchedule ? 'bg-[#0f111a]/40' : ''
                             }`}
                           >
                             {indentLevel > 0 && (
@@ -979,16 +1165,32 @@ export function App() {
                             <button
                               type="button"
                               onClick={() => handleToggle(group.docKey, task)}
-                              aria-label={task.done ? 'Desmarcar tarea' : 'Completar tarea'}
+                              aria-label={
+                                group.docKey === 'recurring'
+                                  ? isRecurringInSchedule
+                                    ? 'Devolver recurrente a Hoy'
+                                    : 'Completar recurrente'
+                                  : task.done
+                                    ? 'Desmarcar tarea'
+                                    : 'Completar tarea'
+                              }
                               className={`-ml-1 shrink-0 px-1 py-0.5 text-sm font-bold tracking-tight transition ${
                                 group.docKey === 'recurring'
-                                  ? 'text-[#bb9af7]'
+                                  ? isRecurringInSchedule
+                                    ? 'text-[#9ece6a]'
+                                    : 'text-[#bb9af7]'
                                   : task.done
                                     ? 'text-[#9ece6a]'
                                     : 'text-[#7aa2f7]'
                               }`}
                             >
-                              {group.docKey === 'recurring' ? '[↻]' : task.done ? '[✓]' : '[ ]'}
+                              {group.docKey === 'recurring'
+                                ? isRecurringInSchedule
+                                  ? '[✓]'
+                                  : '[↻]'
+                                : task.done
+                                  ? '[✓]'
+                                  : '[ ]'}
                             </button>
 
                             {isEditing ? (
@@ -1096,8 +1298,14 @@ export function App() {
                                   {(display.dueDate ||
                                     display.recurrence ||
                                     display.doneDate ||
-                                    display.tags.length > 0) && (
+                                    display.tags.length > 0 ||
+                                    isRecurringInSchedule) && (
                                     <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
+                                      {isRecurringInSchedule && (
+                                        <span className="border border-[#9ece6a]/40 bg-[#9ece6a]/10 px-1.5 py-0.5 text-[#9ece6a]">
+                                          en plazo
+                                        </span>
+                                      )}
                                       {display.dueDate && (
                                         <span
                                           className={`border px-1.5 py-0.5 ${
