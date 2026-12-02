@@ -18,8 +18,9 @@ import (
 )
 
 var (
-	ErrConflict = errors.New("github conflict: file was modified remotely")
-	ErrNotFound = errors.New("file not found in repository")
+	ErrConflict    = errors.New("github conflict: file was modified remotely")
+	ErrNotFound    = errors.New("file not found in repository")
+	ErrNotModified = errors.New("file not modified")
 )
 
 // RemoteFile represents the fetched file content and its Git blob SHA.
@@ -27,6 +28,7 @@ type RemoteFile struct {
 	Content string
 	SHA     string
 	Path    string
+	ETag    string
 }
 
 // Client talks directly to the GitHub Contents API using a Fine-Grained PAT.
@@ -85,6 +87,13 @@ type contentsPutResponse struct {
 
 // Fetch retrieves the latest version of the configured Markdown file from GitHub.
 func (c *Client) Fetch(ctx context.Context) (RemoteFile, error) {
+	return c.FetchIfModified(ctx, "")
+}
+
+// FetchIfModified retrieves the file using conditional GET (If-None-Match).
+// If the remote file has not changed since the given ETag, it returns ErrNotModified
+// without consuming GitHub API rate-limit quota.
+func (c *Client) FetchIfModified(ctx context.Context, etag string) (RemoteFile, error) {
 	reqURL := c.contentsURL()
 	if c.cfg.Branch != "" {
 		reqURL += "?ref=" + url.QueryEscape(c.cfg.Branch)
@@ -95,12 +104,19 @@ func (c *Client) Fetch(ctx context.Context) (RemoteFile, error) {
 		return RemoteFile{}, err
 	}
 	c.setHeaders(req)
+	if etag != "" {
+		req.Header.Set("If-None-Match", etag)
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return RemoteFile{}, err
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotModified {
+		return RemoteFile{}, ErrNotModified
+	}
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -129,6 +145,7 @@ func (c *Client) Fetch(ctx context.Context) (RemoteFile, error) {
 		Content: string(decoded),
 		SHA:     parsed.SHA,
 		Path:    parsed.Path,
+		ETag:    resp.Header.Get("ETag"),
 	}, nil
 }
 

@@ -14,7 +14,12 @@ import {
   X,
 } from 'lucide-react';
 import { SettingsModal } from './components/SettingsModal';
-import { fetchRemoteFile, syncOpsWithGitHub, type GitHubConfig } from './lib/github';
+import {
+  fetchRemoteFile,
+  fetchRemoteFileIfModified,
+  syncOpsWithGitHub,
+  type GitHubConfig,
+} from './lib/github';
 import { MarkdownDocument, taskToRef, type TaskItem, type TaskOp } from './lib/markdown';
 import {
   isConfigValid,
@@ -52,6 +57,8 @@ export function App() {
   const [editingText, setEditingText] = useState<string>('');
 
   const syncInFlightRef = useRef<boolean>(false);
+  const bgPollingRef = useRef<boolean>(false);
+  const etagRef = useRef<string | undefined>(undefined);
   const debounceTimerRef = useRef<number | null>(null);
   const pendingOpsRef = useRef<TaskOp[]>(pendingOps);
   const baseContentRef = useRef<string>(baseContent);
@@ -97,6 +104,7 @@ export function App() {
           const remote = await fetchRemoteFile(activeCfg);
           setBaseContent(remote.content);
           setBaseSha(remote.sha);
+          etagRef.current = remote.etag;
           saveCache({ content: remote.content, sha: remote.sha, updatedAt: Date.now() });
           setSyncState('synced');
         } else {
@@ -109,6 +117,7 @@ export function App() {
           const remaining = pendingOpsRef.current.slice(opsToSync.length);
           setBaseContent(updated.content);
           setBaseSha(updated.sha);
+          etagRef.current = undefined;
           setPendingOps(remaining);
           saveCache({ content: updated.content, sha: updated.sha, updatedAt: Date.now() });
           saveQueue(remaining);
@@ -152,10 +161,42 @@ export function App() {
       }
     };
 
+    // Silent 5-second background auto-sync using ETag (304 Not Modified = 0 quota cost)
+    const intervalId = window.setInterval(async () => {
+      if (
+        document.visibilityState !== 'visible' ||
+        !navigator.onLine ||
+        !isConfigValid(cfg) ||
+        syncInFlightRef.current ||
+        bgPollingRef.current ||
+        pendingOpsRef.current.length > 0
+      ) {
+        return;
+      }
+      bgPollingRef.current = true;
+      try {
+        const remote = await fetchRemoteFileIfModified(cfg, etagRef.current);
+        if (remote && remote.sha !== baseShaRef.current) {
+          setBaseContent(remote.content);
+          setBaseSha(remote.sha);
+          etagRef.current = remote.etag;
+          saveCache({ content: remote.content, sha: remote.sha, updatedAt: Date.now() });
+          setSyncState('synced');
+        } else if (remote?.etag) {
+          etagRef.current = remote.etag;
+        }
+      } catch {
+        // Silent background poll: ignore transient network errors
+      } finally {
+        bgPollingRef.current = false;
+      }
+    }, 5000);
+
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
+      window.clearInterval(intervalId);
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
       document.removeEventListener('visibilitychange', onVisibility);

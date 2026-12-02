@@ -12,6 +12,7 @@ export interface RemoteFile {
   content: string;
   sha: string;
   path: string;
+  etag?: string;
 }
 
 export class GitHubConflictError extends Error {
@@ -65,12 +66,32 @@ async function parseError(resp: Response): Promise<string> {
 }
 
 export async function fetchRemoteFile(cfg: GitHubConfig): Promise<RemoteFile> {
-  const url = `${contentsUrl(cfg)}?ref=${encodeURIComponent(cfg.branch || 'main')}&_t=${Date.now()}`;
+  const res = await fetchRemoteFileIfModified(cfg);
+  if (!res) {
+    throw new Error('Respuesta inesperada 304 sin ETag');
+  }
+  return res;
+}
+
+export async function fetchRemoteFileIfModified(
+  cfg: GitHubConfig,
+  etag?: string
+): Promise<RemoteFile | null> {
+  const url = `${contentsUrl(cfg)}?ref=${encodeURIComponent(cfg.branch || 'main')}`;
+  const reqHeaders = headers(cfg);
+  if (etag) {
+    reqHeaders['If-None-Match'] = etag;
+  }
+
   const resp = await fetch(url, {
     method: 'GET',
-    headers: headers(cfg),
+    headers: reqHeaders,
     cache: 'no-store',
   });
+
+  if (resp.status === 304) {
+    return null;
+  }
 
   if (!resp.ok) {
     throw new Error(`Error al leer GitHub (${resp.status}): ${await parseError(resp)}`);
@@ -81,6 +102,7 @@ export async function fetchRemoteFile(cfg: GitHubConfig): Promise<RemoteFile> {
     content: decodeBase64Utf8(data.content),
     sha: data.sha,
     path: data.path,
+    etag: resp.headers.get('etag') || undefined,
   };
 }
 

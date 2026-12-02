@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -26,9 +27,14 @@ const (
 )
 
 type fetchedMsg struct {
-	file github.RemoteFile
-	err  error
+	file   github.RemoteFile
+	silent bool
+	err    error
 }
+
+type autoSyncTickMsg time.Time
+
+const autoSyncInterval = 5 * time.Second
 
 type syncedMsg struct {
 	file    github.RemoteFile
@@ -49,9 +55,11 @@ type Model struct {
 	doc         *markdown.Document
 	rawContent  string
 	sha         string
+	etag        string
 	pendingOps  []markdown.Op
 	inFlightOps int
 	syncing     bool
+	bgPolling   bool
 	lastSynced  time.Time
 	statusErr   string
 	statusInfo  string
@@ -182,20 +190,30 @@ func (m *Model) initSetupInputs(cfg config.Config) {
 	m.setupFocus = 0
 }
 
-func (m Model) Init() tea.Cmd {
-	if m.mode == modeSetup {
-		return textinput.Blink
-	}
-	return m.fetchCmd()
+func autoSyncTickCmd() tea.Cmd {
+	return tea.Tick(autoSyncInterval, func(t time.Time) tea.Msg {
+		return autoSyncTickMsg(t)
+	})
 }
 
-func (m Model) fetchCmd() tea.Cmd {
+func (m Model) Init() tea.Cmd {
+	if m.mode == modeSetup {
+		return tea.Batch(textinput.Blink, autoSyncTickCmd())
+	}
+	return tea.Batch(m.fetchCmd(false), autoSyncTickCmd())
+}
+
+func (m Model) fetchCmd(silent bool) tea.Cmd {
 	client := m.client
+	etag := ""
+	if silent {
+		etag = m.etag
+	}
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		file, err := client.Fetch(ctx)
-		return fetchedMsg{file: file, err: err}
+		file, err := client.FetchIfModified(ctx, etag)
+		return fetchedMsg{file: file, silent: silent, err: err}
 	}
 }
 
@@ -283,23 +301,45 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 		return m, nil
 
+	case autoSyncTickMsg:
+		nextTick := autoSyncTickCmd()
+		if m.mode != modeSetup && m.client != nil && !m.syncing && !m.bgPolling && len(m.pendingOps) == 0 {
+			m.bgPolling = true
+			return m, tea.Batch(nextTick, m.fetchCmd(true))
+		}
+		return m, nextTick
+
 	case fetchedMsg:
-		m.syncing = false
-		if msg.err != nil {
-			m.statusErr = msg.err.Error()
-			m.statusInfo = ""
+		if msg.silent {
+			m.bgPolling = false
+		} else {
+			m.syncing = false
+		}
+		if errors.Is(msg.err, github.ErrNotModified) {
 			return m, nil
 		}
-		m.rawContent = msg.file.Content
-		m.sha = msg.file.SHA
-		m.doc = markdown.Parse(msg.file.Content)
-		if len(m.pendingOps) > 0 {
-			m.doc.ApplyOps(m.pendingOps)
+		if msg.err != nil {
+			if !msg.silent {
+				m.statusErr = msg.err.Error()
+				m.statusInfo = ""
+			}
+			return m, nil
 		}
-		m.lastSynced = time.Now()
-		m.statusErr = ""
-		m.statusInfo = "Sincronizado"
-		m.clampCursor()
+		if msg.file.SHA != m.sha || !msg.silent {
+			m.rawContent = msg.file.Content
+			m.sha = msg.file.SHA
+			if msg.file.ETag != "" {
+				m.etag = msg.file.ETag
+			}
+			m.doc = markdown.Parse(msg.file.Content)
+			if len(m.pendingOps) > 0 {
+				m.doc.ApplyOps(m.pendingOps)
+			}
+			m.lastSynced = time.Now()
+			m.statusErr = ""
+			m.statusInfo = "Sincronizado"
+			m.clampCursor()
+		}
 		return m, nil
 
 	case syncedMsg:
@@ -312,6 +352,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.rawContent = msg.file.Content
 		m.sha = msg.file.SHA
+		m.etag = ""
 		if msg.applied <= len(m.pendingOps) {
 			m.pendingOps = m.pendingOps[msg.applied:]
 		} else {
@@ -406,7 +447,7 @@ func (m Model) updateSetup(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.syncing = true
 		m.statusErr = ""
 		m.statusInfo = "Conectando con GitHub..."
-		return m, m.fetchCmd()
+		return m, m.fetchCmd(false)
 	}
 
 	var cmd tea.Cmd
@@ -496,7 +537,7 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, m.syncCmd(m.rawContent, m.sha, m.pendingOps)
 			}
 			m.statusInfo = "Actualizando desde GitHub..."
-			return m, m.fetchCmd()
+			return m, m.fetchCmd(false)
 		}
 	case "c":
 		m.initSetupInputs(m.cfg)
