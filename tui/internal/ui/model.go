@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -26,21 +27,60 @@ const (
 	modeSetup
 )
 
-type fetchedMsg struct {
-	file   github.RemoteFile
+type tabID int
+
+const (
+	tabHoy tabID = iota
+	tabRutinas
+	tabRecurrentes
+	tabTodo
+	tabLog
+)
+
+type docKey string
+
+const (
+	docTodo      docKey = "todo"
+	docRoutines  docKey = "routines"
+	docRecurring docKey = "recurring"
+	docLog       docKey = "log"
+)
+
+type docState struct {
+	path       string
+	doc        *markdown.Document
+	rawContent string
+	sha        string
+	etag       string
+	pendingOps []markdown.Op
+}
+
+type visibleRow struct {
+	key        docKey
+	groupTitle string
+	groupColor lipgloss.Color
+	item       markdown.TaskItem
+}
+
+type fetchedAllMsg struct {
+	files  map[docKey]github.RemoteFile
 	silent bool
+	toast  string
 	err    error
+}
+
+type syncedDocMsg struct {
+	key     docKey
+	file    github.RemoteFile
+	applied int
+	logFile *github.RemoteFile
+	toast   string
+	err     error
 }
 
 type autoSyncTickMsg time.Time
 
 const autoSyncInterval = 5 * time.Second
-
-type syncedMsg struct {
-	file    github.RemoteFile
-	applied int
-	err     error
-}
 
 // Model is the Bubble Tea application state.
 type Model struct {
@@ -48,56 +88,53 @@ type Model struct {
 	client *github.Client
 
 	mode   viewMode
+	tab    tabID
 	width  int
 	height int
 
-	// Document & sync state
-	doc         *markdown.Document
-	rawContent  string
-	sha         string
-	etag        string
-	pendingOps  []markdown.Op
-	inFlightOps int
-	syncing     bool
-	bgPolling   bool
-	lastSynced  time.Time
-	statusErr   string
-	statusInfo  string
+	docs       map[docKey]*docState
+	syncing    bool
+	bgPolling  bool
+	lastSynced time.Time
+	statusErr  string
+	statusInfo string
 
-	// List navigation state
 	cursor    int
 	hideDone  bool
 	filterStr string
 
-	// Inputs for add/edit/filter
 	input      textinput.Model
+	addDocKey  docKey
 	addSection string
+	editDocKey docKey
 	editTarget markdown.TaskRef
 
-	// Setup wizard inputs
 	setupInputs []textinput.Model
 	setupFocus  int
 	setupErr    string
 }
 
 var (
-	colorAccent  = lipgloss.Color("#7aa2f7") // Tokyo Night blue (Omarchy-friendly)
+	colorAccent  = lipgloss.Color("#7aa2f7")
+	colorCyan    = lipgloss.Color("#7dcfff")
+	colorPurple  = lipgloss.Color("#bb9af7")
 	colorGreen   = lipgloss.Color("#9ece6a")
 	colorYellow  = lipgloss.Color("#e0af68")
 	colorRed     = lipgloss.Color("#f7768e")
 	colorMuted   = lipgloss.Color("#565f89")
+	colorBorder  = lipgloss.Color("#292e42")
 	colorText    = lipgloss.Color("#c0caf5")
 	colorSubtle  = lipgloss.Color("#a9b1d6")
-	colorSurface = lipgloss.Color("#24283b")
+	colorSurface = lipgloss.Color("#1f2335")
 
-	titleStyle = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(colorAccent)
+	titleStyle = lipgloss.NewStyle().Bold(true).Foreground(colorAccent)
 
-	sectionStyle = lipgloss.NewStyle().
+	activeTabStyle = lipgloss.NewStyle().
 			Bold(true).
-			Foreground(colorYellow).
-			MarginTop(1)
+			Foreground(colorAccent).
+			Underline(true)
+
+	inactiveTabStyle = lipgloss.NewStyle().Foreground(colorMuted)
 
 	selectedStyle = lipgloss.NewStyle().
 			Background(colorSurface).
@@ -108,41 +145,54 @@ var (
 			Foreground(colorMuted).
 			Strikethrough(true)
 
-	normalStyle = lipgloss.NewStyle().
-			Foreground(colorText)
-
-	checkDoneStyle = lipgloss.NewStyle().
-			Foreground(colorGreen).
-			Bold(true)
-
-	checkOpenStyle = lipgloss.NewStyle().
-			Foreground(colorAccent)
-
-	mutedStyle = lipgloss.NewStyle().
-			Foreground(colorMuted)
-
-	errStyle = lipgloss.NewStyle().
-			Foreground(colorRed).
-			Bold(true)
-
-	okStyle = lipgloss.NewStyle().
-		Foreground(colorGreen)
+	normalStyle    = lipgloss.NewStyle().Foreground(colorText)
+	checkDoneStyle = lipgloss.NewStyle().Foreground(colorGreen).Bold(true)
+	checkOpenStyle = lipgloss.NewStyle().Foreground(colorAccent).Bold(true)
+	checkRecStyle  = lipgloss.NewStyle().Foreground(colorPurple).Bold(true)
+	mutedStyle     = lipgloss.NewStyle().Foreground(colorMuted)
+	errStyle       = lipgloss.NewStyle().Foreground(colorRed).Bold(true)
+	okStyle        = lipgloss.NewStyle().Foreground(colorGreen)
 
 	boxStyle = lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
+			Border(lipgloss.NormalBorder()).
 			BorderForeground(colorAccent).
 			Padding(1, 2)
 )
 
-// NewModel initializes the TUI model. If config is incomplete, it starts in setup mode.
+func initDocs(cfg config.Config) map[docKey]*docState {
+	todoPath := cfg.Path
+	if todoPath == "" {
+		todoPath = "_ToDo.md"
+	}
+	return map[docKey]*docState{
+		docTodo:      {path: todoPath, doc: markdown.Parse("")},
+		docRoutines:  {path: markdown.DeriveSiblingPath(todoPath, "_Rutinas.md"), doc: markdown.Parse("")},
+		docRecurring: {path: markdown.DeriveSiblingPath(todoPath, "_Recurrentes.md"), doc: markdown.Parse("")},
+		docLog:       {path: markdown.DeriveSiblingPath(todoPath, "_Log.md"), doc: markdown.Parse("")},
+	}
+}
+
+func defaultTemplateFor(k docKey) string {
+	switch k {
+	case docRoutines:
+		return fmt.Sprintf("---\nlast_reset: %s\n---\n\n## Rutina Diaria\n", markdown.TodayISO())
+	case docRecurring:
+		return "## Semanales\n\n## Mensuales\n"
+	default:
+		return ""
+	}
+}
+
+// NewModel initializes the TUI model.
 func NewModel(cfg config.Config) Model {
 	ti := textinput.New()
 	ti.CharLimit = 240
-	ti.Width = 60
+	ti.Width = 64
 
 	m := Model{
 		cfg:   cfg,
-		doc:   markdown.Parse(""),
+		tab:   tabHoy,
+		docs:  initDocs(cfg),
 		input: ti,
 	}
 	m.initSetupInputs(cfg)
@@ -153,9 +203,8 @@ func NewModel(cfg config.Config) Model {
 		m.mode = modeList
 		m.client = github.NewClient(cfg)
 		m.syncing = true
-		m.statusInfo = "Cargando " + cfg.Path + "..."
+		m.statusInfo = "Cargando notas..."
 	}
-
 	return m
 }
 
@@ -200,72 +249,187 @@ func (m Model) Init() tea.Cmd {
 	if m.mode == modeSetup {
 		return tea.Batch(textinput.Blink, autoSyncTickCmd())
 	}
-	return tea.Batch(m.fetchCmd(false), autoSyncTickCmd())
+	return tea.Batch(m.fetchAllCmd(false), autoSyncTickCmd())
 }
 
-func (m Model) fetchCmd(silent bool) tea.Cmd {
+func (m Model) fetchAllCmd(silent bool) tea.Cmd {
 	client := m.client
-	etag := ""
+	paths := map[docKey]string{
+		docTodo:      m.docs[docTodo].path,
+		docRoutines:  m.docs[docRoutines].path,
+		docRecurring: m.docs[docRecurring].path,
+		docLog:       m.docs[docLog].path,
+	}
+	etags := map[docKey]string{}
 	if silent {
-		etag = m.etag
+		for k, d := range m.docs {
+			etags[k] = d.etag
+		}
 	}
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		file, err := client.FetchIfModified(ctx, etag)
-		return fetchedMsg{file: file, silent: silent, err: err}
-	}
-}
 
-func (m Model) syncCmd(baseContent, baseSHA string, ops []markdown.Op) tea.Cmd {
-	client := m.client
-	opsCopy := append([]markdown.Op(nil), ops...)
-	msg := buildCommitMessage(opsCopy)
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		file, err := client.SyncOps(ctx, baseContent, baseSHA, opsCopy, msg)
-		return syncedMsg{file: file, applied: len(opsCopy), err: err}
-	}
-}
 
-func buildCommitMessage(ops []markdown.Op) string {
-	if len(ops) == 1 {
-		switch ops[0].Kind {
-		case markdown.OpToggle:
-			if ops[0].Done {
-				return "todo(tui): complete task"
+		out := make(map[docKey]github.RemoteFile)
+		var toast string
+
+		for _, k := range []docKey{docTodo, docRoutines, docRecurring, docLog} {
+			f, err := client.FetchFile(ctx, paths[k], etags[k])
+			if errors.Is(err, github.ErrNotModified) {
+				continue
 			}
-			return "todo(tui): reopen task"
-		case markdown.OpAdd:
-			return "todo(tui): add task"
-		case markdown.OpEdit:
-			return "todo(tui): edit task"
-		case markdown.OpDelete:
-			return "todo(tui): delete task"
+			if errors.Is(err, github.ErrNotFound) {
+				out[k] = github.RemoteFile{Path: paths[k]}
+				continue
+			}
+			if err != nil {
+				if k == docTodo {
+					return fetchedAllMsg{silent: silent, err: err}
+				}
+				continue
+			}
+			out[k] = f
 		}
+
+		// Automatic daily routine reset check
+		if rf, ok := out[docRoutines]; ok && strings.TrimSpace(rf.Content) != "" && rf.SHA != "" {
+			today := markdown.TodayISO()
+			lastReset := markdown.GetLastResetDate(rf.Content)
+			if lastReset == "" {
+				stamped := markdown.SetLastResetDate(rf.Content, today)
+				if newSHA, err := client.UpsertFile(ctx, paths[docRoutines], stamped, rf.SHA, "todo(_Rutinas.md): init last_reset"); err == nil {
+					rf.Content = stamped
+					rf.SHA = newSHA
+					rf.ETag = ""
+					out[docRoutines] = rf
+				}
+			} else if lastReset < today {
+				res := markdown.ResetRoutinesContent(rf.Content, today)
+				if newSHA, err := client.UpsertFile(ctx, paths[docRoutines], res.ResetContent, rf.SHA, fmt.Sprintf("todo(_Rutinas.md): daily reset (%s)", today)); err == nil {
+					rf.Content = res.ResetContent
+					rf.SHA = newSHA
+					rf.ETag = ""
+					out[docRoutines] = rf
+					toast = fmt.Sprintf("↻ Rutinas reseteadas para %s", today)
+					if len(res.CompletedNames) > 0 {
+						logDate := res.PrevDate
+						if logDate == "" {
+							logDate = lastReset
+						}
+						entry := fmt.Sprintf("- %s | rutinas: %d/%d | %s", logDate, len(res.CompletedNames), res.TotalCount, strings.Join(res.CompletedNames, ", "))
+						if lf, lerr := client.PrependLogEntry(ctx, paths[docLog], entry); lerr == nil {
+							out[docLog] = lf
+						}
+					}
+				}
+			}
+		}
+
+		return fetchedAllMsg{files: out, silent: silent, toast: toast}
 	}
-	return fmt.Sprintf("todo(tui): sync %d changes", len(ops))
 }
 
-func (m Model) visibleTasks() []markdown.TaskItem {
-	all := m.doc.Tasks()
-	out := make([]markdown.TaskItem, 0, len(all))
+func (m Model) syncDocCmd(k docKey, ops []markdown.Op, logEntry, toast string) tea.Cmd {
+	client := m.client
+	d := m.docs[k]
+	filePath := d.path
+	logPath := m.docs[docLog].path
+	baseContent := d.rawContent
+	baseSHA := d.sha
+	opsCopy := append([]markdown.Op(nil), ops...)
+	msg := fmt.Sprintf("todo(%s): sync %d changes", k, len(opsCopy))
+	tmpl := defaultTemplateFor(k)
+
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		file, err := client.SyncFileOps(ctx, filePath, baseContent, baseSHA, opsCopy, msg, tmpl)
+		if err != nil {
+			return syncedDocMsg{key: k, err: err}
+		}
+
+		var lf *github.RemoteFile
+		if logEntry != "" {
+			if updatedLog, lerr := client.PrependLogEntry(ctx, logPath, logEntry); lerr == nil {
+				lf = &updatedLog
+			}
+		}
+		return syncedDocMsg{key: k, file: file, applied: len(opsCopy), logFile: lf, toast: toast}
+	}
+}
+
+func (m Model) totalPendingOps() int {
+	return len(m.docs[docTodo].pendingOps) + len(m.docs[docRoutines].pendingOps) + len(m.docs[docRecurring].pendingOps)
+}
+
+func (m Model) visibleRows() []visibleRow {
 	q := strings.ToLower(strings.TrimSpace(m.filterStr))
-	for _, t := range all {
+	today := markdown.TodayISO()
+	rows := make([]visibleRow, 0)
+
+	matches := func(t markdown.TaskItem) bool {
 		if m.hideDone && t.Done {
-			continue
+			return false
 		}
 		if q != "" && !strings.Contains(strings.ToLower(t.Text), q) && !strings.Contains(strings.ToLower(t.Section), q) {
-			continue
+			return false
 		}
-		out = append(out, t)
+		return true
 	}
-	return out
+
+	appendTasks := func(k docKey, items []markdown.TaskItem, col lipgloss.Color, fallback string) {
+		for _, t := range items {
+			if !matches(t) {
+				continue
+			}
+			sec := t.Section
+			if sec == "" {
+				sec = fallback
+			}
+			rows = append(rows, visibleRow{key: k, groupTitle: sec, groupColor: col, item: t})
+		}
+	}
+
+	switch m.tab {
+	case tabHoy:
+		for _, t := range m.docs[docRecurring].doc.Tasks() {
+			if markdown.IsTaskDueOrOverdue(t.Text, today) && matches(t) {
+				rows = append(rows, visibleRow{
+					key:        docRecurring,
+					groupTitle: "TOCA HOY (RECURRENTES)",
+					groupColor: colorPurple,
+					item:       t,
+				})
+			}
+		}
+		appendTasks(docRoutines, m.docs[docRoutines].doc.Tasks(), colorCyan, "RUTINA DIARIA")
+		appendTasks(docTodo, m.docs[docTodo].doc.Tasks(), colorYellow, "TODO")
+	case tabRutinas:
+		appendTasks(docRoutines, m.docs[docRoutines].doc.Tasks(), colorCyan, "RUTINA DIARIA")
+	case tabRecurrentes:
+		items := append([]markdown.TaskItem(nil), m.docs[docRecurring].doc.Tasks()...)
+		sort.SliceStable(items, func(i, j int) bool {
+			di := markdown.ExtractDueDate(items[i].Text)
+			dj := markdown.ExtractDueDate(items[j].Text)
+			if di == "" {
+				di = "9999-99-99"
+			}
+			if dj == "" {
+				dj = "9999-99-99"
+			}
+			return di < dj
+		})
+		appendTasks(docRecurring, items, colorPurple, "RECURRENTES")
+	case tabTodo:
+		appendTasks(docTodo, m.docs[docTodo].doc.Tasks(), colorYellow, "TODO")
+	}
+	return rows
 }
 
 func (m *Model) clampCursor() {
-	vis := m.visibleTasks()
+	vis := m.visibleRows()
 	if len(vis) == 0 {
 		m.cursor = 0
 		return
@@ -278,18 +442,17 @@ func (m *Model) clampCursor() {
 	}
 }
 
-func (m *Model) queueOp(op markdown.Op) tea.Cmd {
-	// Optimistic local update
-	m.doc.ApplyOps([]markdown.Op{op})
-	m.pendingOps = append(m.pendingOps, op)
+func (m *Model) queueOp(k docKey, op markdown.Op, logEntry, toast string) tea.Cmd {
+	d := m.docs[k]
+	d.doc.ApplyOps([]markdown.Op{op})
+	d.pendingOps = append(d.pendingOps, op)
 	m.clampCursor()
 
 	if !m.syncing && m.client != nil {
 		m.syncing = true
 		m.statusErr = ""
 		m.statusInfo = "Sincronizando..."
-		m.inFlightOps = len(m.pendingOps)
-		return m.syncCmd(m.rawContent, m.sha, m.pendingOps)
+		return m.syncDocCmd(k, d.pendingOps, logEntry, toast)
 	}
 	return nil
 }
@@ -303,20 +466,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case autoSyncTickMsg:
 		nextTick := autoSyncTickCmd()
-		if m.mode != modeSetup && m.client != nil && !m.syncing && !m.bgPolling && len(m.pendingOps) == 0 {
+		if m.mode != modeSetup && m.client != nil && !m.syncing && !m.bgPolling && m.totalPendingOps() == 0 {
 			m.bgPolling = true
-			return m, tea.Batch(nextTick, m.fetchCmd(true))
+			return m, tea.Batch(nextTick, m.fetchAllCmd(true))
 		}
 		return m, nextTick
 
-	case fetchedMsg:
+	case fetchedAllMsg:
 		if msg.silent {
 			m.bgPolling = false
 		} else {
 			m.syncing = false
-		}
-		if errors.Is(msg.err, github.ErrNotModified) {
-			return m, nil
 		}
 		if msg.err != nil {
 			if !msg.silent {
@@ -325,52 +485,76 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		if msg.file.SHA != m.sha || !msg.silent {
-			m.rawContent = msg.file.Content
-			m.sha = msg.file.SHA
-			if msg.file.ETag != "" {
-				m.etag = msg.file.ETag
+		changed := !msg.silent
+		for k, f := range msg.files {
+			d := m.docs[k]
+			if f.SHA != d.sha || !msg.silent {
+				d.rawContent = f.Content
+				d.sha = f.SHA
+				if f.ETag != "" {
+					d.etag = f.ETag
+				}
+				d.doc = markdown.Parse(f.Content)
+				if len(d.pendingOps) > 0 {
+					d.doc.ApplyOps(d.pendingOps)
+				}
+				changed = true
 			}
-			m.doc = markdown.Parse(msg.file.Content)
-			if len(m.pendingOps) > 0 {
-				m.doc.ApplyOps(m.pendingOps)
-			}
+		}
+		if changed {
 			m.lastSynced = time.Now()
 			m.statusErr = ""
-			m.statusInfo = "Sincronizado"
+			if msg.toast != "" {
+				m.statusInfo = msg.toast
+			} else {
+				m.statusInfo = "Sincronizado"
+			}
 			m.clampCursor()
 		}
 		return m, nil
 
-	case syncedMsg:
+	case syncedDocMsg:
 		if msg.err != nil {
 			m.syncing = false
-			m.inFlightOps = 0
-			m.statusErr = "Error al guardar (pulsa r para reintentar): " + msg.err.Error()
+			m.statusErr = "Error al guardar (pulsa r): " + msg.err.Error()
 			m.statusInfo = ""
 			return m, nil
 		}
-		m.rawContent = msg.file.Content
-		m.sha = msg.file.SHA
-		m.etag = ""
-		if msg.applied <= len(m.pendingOps) {
-			m.pendingOps = m.pendingOps[msg.applied:]
+		d := m.docs[msg.key]
+		d.rawContent = msg.file.Content
+		d.sha = msg.file.SHA
+		d.etag = ""
+		if msg.applied <= len(d.pendingOps) {
+			d.pendingOps = d.pendingOps[msg.applied:]
 		} else {
-			m.pendingOps = nil
+			d.pendingOps = nil
 		}
-		m.inFlightOps = 0
-		m.doc = markdown.Parse(msg.file.Content)
-		if len(m.pendingOps) > 0 {
-			// More operations were queued while this sync was in flight; flush them now!
-			m.doc.ApplyOps(m.pendingOps)
-			m.inFlightOps = len(m.pendingOps)
-			m.clampCursor()
-			return m, m.syncCmd(m.rawContent, m.sha, m.pendingOps)
+		d.doc = markdown.Parse(msg.file.Content)
+		if len(d.pendingOps) > 0 {
+			d.doc.ApplyOps(d.pendingOps)
 		}
+		if msg.logFile != nil {
+			ld := m.docs[docLog]
+			ld.rawContent = msg.logFile.Content
+			ld.sha = msg.logFile.SHA
+			ld.etag = ""
+		}
+
+		// Flush any other pending ops queued while syncing
+		for _, k := range []docKey{docTodo, docRoutines, docRecurring} {
+			if len(m.docs[k].pendingOps) > 0 {
+				return m, m.syncDocCmd(k, m.docs[k].pendingOps, "", "")
+			}
+		}
+
 		m.syncing = false
 		m.lastSynced = time.Now()
 		m.statusErr = ""
-		m.statusInfo = "Sincronizado"
+		if msg.toast != "" {
+			m.statusInfo = msg.toast
+		} else {
+			m.statusInfo = "Sincronizado"
+		}
 		m.clampCursor()
 		return m, nil
 
@@ -378,7 +562,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
 		}
-
 		switch m.mode {
 		case modeSetup:
 			return m.updateSetup(msg)
@@ -390,7 +573,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateList(msg)
 		}
 	}
-
 	return m, nil
 }
 
@@ -433,7 +615,7 @@ func (m Model) updateSetup(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			cfg.Path = "_ToDo.md"
 		}
 		if !cfg.IsValid() {
-			m.setupErr = "Rellena owner, repo, ruta y token de GitHub."
+			m.setupErr = "Rellena owner, repo, ruta y token."
 			return m, nil
 		}
 		if err := config.Save(cfg); err != nil {
@@ -441,26 +623,47 @@ func (m Model) updateSetup(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.cfg = cfg
+		m.docs = initDocs(cfg)
 		m.client = github.NewClient(cfg)
 		m.mode = modeList
 		m.setupErr = ""
 		m.syncing = true
 		m.statusErr = ""
 		m.statusInfo = "Conectando con GitHub..."
-		return m, m.fetchCmd(false)
+		return m, m.fetchAllCmd(false)
 	}
-
 	var cmd tea.Cmd
 	m.setupInputs[m.setupFocus], cmd = m.setupInputs[m.setupFocus].Update(msg)
 	return m, cmd
 }
 
 func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	vis := m.visibleTasks()
+	vis := m.visibleRows()
 
 	switch msg.String() {
 	case "q":
 		return m, tea.Quit
+	case "1":
+		m.tab = tabHoy
+		m.cursor = 0
+	case "2":
+		m.tab = tabRutinas
+		m.cursor = 0
+	case "3":
+		m.tab = tabRecurrentes
+		m.cursor = 0
+	case "4":
+		m.tab = tabTodo
+		m.cursor = 0
+	case "5":
+		m.tab = tabLog
+		m.cursor = 0
+	case "tab":
+		m.tab = (m.tab + 1) % 5
+		m.cursor = 0
+	case "shift+tab":
+		m.tab = (m.tab + 4) % 5
+		m.cursor = 0
 	case "j", "down":
 		if m.cursor < len(vis)-1 {
 			m.cursor++
@@ -476,20 +679,45 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.cursor = len(vis) - 1
 		}
 	case " ", "enter":
-		if len(vis) > 0 && m.cursor < len(vis) {
-			t := vis[m.cursor]
-			cmd := m.queueOp(markdown.Op{
+		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
+			row := vis[m.cursor]
+			if row.key == docRecurring && !row.item.Done {
+				today := markdown.TodayISO()
+				nextText, nextDue := markdown.RescheduleTaskText(row.item.Text, today)
+				cleanTitle := markdown.CleanTaskTitle(row.item.Text)
+				logEntry := fmt.Sprintf("- %s | recurrente: %s (próxima: %s)", today, cleanTitle, nextDue)
+				toast := fmt.Sprintf("✓ %s → próxima: %s", cleanTitle, nextDue)
+				return m, m.queueOp(docRecurring, markdown.Op{
+					Kind:    markdown.OpEdit,
+					Target:  row.item.Ref(),
+					NewText: nextText,
+				}, logEntry, toast)
+			}
+			return m, m.queueOp(row.key, markdown.Op{
 				Kind:   markdown.OpToggle,
-				Target: t.Ref(),
-				Done:   !t.Done,
-			})
-			return m, cmd
+				Target: row.item.Ref(),
+				Done:   !row.item.Done,
+			}, "", "")
 		}
 	case "a":
+		if m.tab == tabLog {
+			return m, nil
+		}
+		switch m.tab {
+		case tabRutinas:
+			m.addDocKey = docRoutines
+		case tabRecurrentes:
+			m.addDocKey = docRecurring
+		default:
+			m.addDocKey = docTodo
+			if len(vis) > 0 && m.cursor < len(vis) {
+				m.addDocKey = vis[m.cursor].key
+			}
+		}
 		m.addSection = ""
-		if len(vis) > 0 && m.cursor < len(vis) {
-			m.addSection = vis[m.cursor].Section
-		} else if secs := m.doc.Sections(); len(secs) > 0 {
+		if len(vis) > 0 && m.cursor < len(vis) && vis[m.cursor].key == m.addDocKey {
+			m.addSection = vis[m.cursor].item.Section
+		} else if secs := m.docs[m.addDocKey].doc.Sections(); len(secs) > 0 {
 			m.addSection = secs[0]
 		}
 		m.input.SetValue("")
@@ -498,24 +726,24 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mode = modeAdd
 		return m, textinput.Blink
 	case "e":
-		if len(vis) > 0 && m.cursor < len(vis) {
-			t := vis[m.cursor]
-			m.editTarget = t.Ref()
-			m.input.SetValue(t.Text)
+		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
+			row := vis[m.cursor]
+			m.editDocKey = row.key
+			m.editTarget = row.item.Ref()
+			m.input.SetValue(row.item.Text)
 			m.input.CursorEnd()
-			m.input.Placeholder = "Editar tarea..."
 			m.input.Focus()
 			m.mode = modeEdit
 			return m, textinput.Blink
 		}
 	case "d":
-		if len(vis) > 0 && m.cursor < len(vis) {
+		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
 			m.mode = modeConfirmDelete
 		}
 	case "/":
 		m.input.SetValue(m.filterStr)
 		m.input.CursorEnd()
-		m.input.Placeholder = "Filtrar tareas..."
+		m.input.Placeholder = "Filtrar..."
 		m.input.Focus()
 		m.mode = modeFilter
 		return m, textinput.Blink
@@ -531,20 +759,19 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if !m.syncing && m.client != nil {
 			m.syncing = true
 			m.statusErr = ""
-			if len(m.pendingOps) > 0 {
-				m.statusInfo = "Reintentando sincronización..."
-				m.inFlightOps = len(m.pendingOps)
-				return m, m.syncCmd(m.rawContent, m.sha, m.pendingOps)
+			m.statusInfo = "Sincronizando..."
+			for _, k := range []docKey{docTodo, docRoutines, docRecurring} {
+				if len(m.docs[k].pendingOps) > 0 {
+					return m, m.syncDocCmd(k, m.docs[k].pendingOps, "", "")
+				}
 			}
-			m.statusInfo = "Actualizando desde GitHub..."
-			return m, m.fetchCmd(false)
+			return m, m.fetchAllCmd(false)
 		}
 	case "c":
 		m.initSetupInputs(m.cfg)
 		m.mode = modeSetup
 		return m, textinput.Blink
 	}
-
 	return m, nil
 }
 
@@ -567,19 +794,19 @@ func (m Model) updateInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		switch prevMode {
 		case modeAdd:
 			if val != "" {
-				return m, m.queueOp(markdown.Op{
+				return m, m.queueOp(m.addDocKey, markdown.Op{
 					Kind:    markdown.OpAdd,
 					Target:  markdown.TaskRef{Section: m.addSection},
 					NewText: val,
-				})
+				}, "", "")
 			}
 		case modeEdit:
 			if val != "" {
-				return m, m.queueOp(markdown.Op{
+				return m, m.queueOp(m.editDocKey, markdown.Op{
 					Kind:    markdown.OpEdit,
 					Target:  m.editTarget,
 					NewText: val,
-				})
+				}, "", "")
 			}
 		case modeFilter:
 			m.filterStr = val
@@ -600,19 +827,63 @@ func (m Model) updateInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m Model) updateConfirmDelete(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "y", "Y", "enter":
-		vis := m.visibleTasks()
+		vis := m.visibleRows()
 		m.mode = modeList
 		if len(vis) > 0 && m.cursor < len(vis) {
-			t := vis[m.cursor]
-			return m, m.queueOp(markdown.Op{
+			row := vis[m.cursor]
+			return m, m.queueOp(row.key, markdown.Op{
 				Kind:   markdown.OpDelete,
-				Target: t.Ref(),
-			})
+				Target: row.item.Ref(),
+			}, "", "")
 		}
 	case "n", "N", "esc":
 		m.mode = modeList
 	}
 	return m, nil
+}
+
+func renderProgressBar(done, total, width int) string {
+	if width < 6 {
+		width = 6
+	}
+	filled := 0
+	pct := 0
+	if total > 0 {
+		pct = (done * 100) / total
+		filled = (done * width) / total
+	}
+	bar := lipgloss.NewStyle().Foreground(colorGreen).Render(strings.Repeat("━", filled)) +
+		lipgloss.NewStyle().Foreground(colorBorder).Render(strings.Repeat("━", width-filled))
+	return fmt.Sprintf("%s %s", bar, mutedStyle.Render(fmt.Sprintf("%d%%", pct)))
+}
+
+func formatTaskDisplay(raw string, done bool, today string) string {
+	clean := markdown.CleanTaskTitle(raw)
+	due := markdown.ExtractDueDate(raw)
+	rec := markdown.ExtractRecurrenceRule(raw)
+
+	var textPart string
+	if done {
+		textPart = doneStyle.Render(clean)
+	} else {
+		textPart = normalStyle.Render(clean)
+	}
+
+	var badges []string
+	if due != "" {
+		col := colorAccent
+		if !done && due < today {
+			col = colorRed
+		}
+		badges = append(badges, lipgloss.NewStyle().Foreground(col).Render("due:"+due))
+	}
+	if rec != "" {
+		badges = append(badges, lipgloss.NewStyle().Foreground(colorPurple).Render("↻ "+rec))
+	}
+	if len(badges) > 0 {
+		return textPart + "  " + strings.Join(badges, " ")
+	}
+	return textPart
 }
 
 func (m Model) View() string {
@@ -621,132 +892,158 @@ func (m Model) View() string {
 	}
 
 	var b strings.Builder
+	today := markdown.TodayISO()
 
-	// Header
-	allTasks := m.doc.Tasks()
+	// Top statusline
+	visAll := m.visibleRows()
 	doneCount := 0
-	for _, t := range allTasks {
-		if t.Done {
+	for _, r := range visAll {
+		if r.item.Done {
 			doneCount++
 		}
 	}
-	pendingCount := len(allTasks) - doneCount
+	openCount := len(visAll) - doneCount
 
-	headerLeft := titleStyle.Render(fmt.Sprintf("✦ %s/%s · %s", m.cfg.Owner, m.cfg.Repo, m.cfg.Path))
-	headerRight := mutedStyle.Render(fmt.Sprintf("%d pendientes · %d hechas", pendingCount, doneCount))
+	headerLeft := titleStyle.Render("❯ " + m.cfg.Path)
+	headerRight := mutedStyle.Render(fmt.Sprintf("%d open · %d done  ", openCount, doneCount)) +
+		renderProgressBar(doneCount, len(visAll), 14)
 	b.WriteString(headerLeft + "   " + headerRight + "\n")
 
-	if m.filterStr != "" || m.hideDone {
-		var badges []string
-		if m.filterStr != "" {
-			badges = append(badges, fmt.Sprintf("filtro: %q", m.filterStr))
-		}
-		if m.hideDone {
-			badges = append(badges, "ocultando completadas")
-		}
-		b.WriteString(mutedStyle.Render("  ["+strings.Join(badges, " · ")+"]") + "\n")
+	// tmux-style tabs
+	tabLabels := []struct {
+		id    tabID
+		label string
+	}{
+		{tabHoy, "1:HOY"},
+		{tabRutinas, "2:RUTINAS"},
+		{tabRecurrentes, "3:RECURRENTES"},
+		{tabTodo, "4:TODO"},
+		{tabLog, "5:LOG"},
 	}
-
-	// Task list
-	vis := m.visibleTasks()
-	if len(vis) == 0 {
-		if m.syncing && m.sha == "" {
-			b.WriteString("\n  " + mutedStyle.Render("Descargando tareas desde GitHub...") + "\n")
+	var tabParts []string
+	for _, tl := range tabLabels {
+		if m.tab == tl.id {
+			tabParts = append(tabParts, activeTabStyle.Render(tl.label))
 		} else {
-			b.WriteString("\n  " + mutedStyle.Render("No hay tareas para mostrar. Pulsa 'a' para añadir una.") + "\n")
+			tabParts = append(tabParts, inactiveTabStyle.Render(tl.label))
+		}
+	}
+	b.WriteString(strings.Join(tabParts, "   ") + "\n")
+	b.WriteString(mutedStyle.Render(strings.Repeat("─", 72)) + "\n")
+
+	if m.tab == tabLog {
+		lines := strings.Split(strings.ReplaceAll(m.docs[docLog].rawContent, "\r\n", "\n"), "\n")
+		shown := 0
+		for _, l := range lines {
+			l = strings.TrimSpace(l)
+			if !strings.HasPrefix(l, "- ") {
+				continue
+			}
+			parts := strings.SplitN(l[2:], " | ", 2)
+			if len(parts) == 2 {
+				b.WriteString("  " + titleStyle.Render(parts[0]) + "  " + normalStyle.Render(parts[1]) + "\n")
+			} else {
+				b.WriteString("  " + normalStyle.Render(l[2:]) + "\n")
+			}
+			shown++
+			if shown >= 20 {
+				break
+			}
+		}
+		if shown == 0 {
+			b.WriteString("\n  " + mutedStyle.Render("— aún no hay registros en _Log.md —") + "\n")
+		}
+	} else if len(visAll) == 0 {
+		if m.syncing {
+			b.WriteString("\n  " + mutedStyle.Render("↻ sincronizando con github...") + "\n")
+		} else {
+			b.WriteString("\n  " + mutedStyle.Render("— sin tareas — pulsa 'a' para añadir") + "\n")
 		}
 	} else {
-		// Simple viewport windowing for tall lists
 		maxRows := 22
-		if m.height > 10 {
-			maxRows = m.height - 9
+		if m.height > 12 {
+			maxRows = m.height - 10
 		}
 		start := 0
 		if m.cursor >= maxRows {
 			start = m.cursor - maxRows + 1
 		}
 		end := start + maxRows
-		if end > len(vis) {
-			end = len(vis)
+		if end > len(visAll) {
+			end = len(visAll)
 		}
 
-		lastSec := "\x00"
+		lastGroup := "\x00"
 		for i := start; i < end; i++ {
-			t := vis[i]
-			if t.Section != lastSec {
-				lastSec = t.Section
-				if t.Section != "" {
-					b.WriteString(sectionStyle.Render("▸ "+t.Section) + "\n")
-				}
+			r := visAll[i]
+			groupKey := string(r.key) + ":" + r.groupTitle
+			if groupKey != lastGroup {
+				lastGroup = groupKey
+				secHeader := lipgloss.NewStyle().Bold(true).Foreground(r.groupColor).Render("# " + strings.ToUpper(r.groupTitle))
+				b.WriteString("\n" + secHeader + "\n")
 			}
 
-			indent := strings.ReplaceAll(t.Indent, "\t", "  ")
+			indentSpaces := len(strings.ReplaceAll(r.item.Indent, "\t", "  "))
+			treePrefix := ""
+			if indentSpaces >= 2 {
+				treePrefix = strings.Repeat(" ", indentSpaces-2) + mutedStyle.Render("├─ ")
+			}
+
 			var box string
-			var text string
-			if t.Done {
+			if r.key == docRecurring {
+				box = checkRecStyle.Render("[↻]")
+			} else if r.item.Done {
 				box = checkDoneStyle.Render("[✓]")
-				text = doneStyle.Render(t.Text)
 			} else {
 				box = checkOpenStyle.Render("[ ]")
-				text = normalStyle.Render(t.Text)
 			}
 
-			prefix := "  "
-			line := fmt.Sprintf("%s%s%s %s", prefix, indent, box, text)
+			content := formatTaskDisplay(r.item.Text, r.item.Done, today)
 			if i == m.cursor {
-				prefix = "▶ "
-				raw := fmt.Sprintf("%s%s%s %s", prefix, indent, box, t.Text)
-				line = selectedStyle.Render(raw)
+				raw := fmt.Sprintf("▶ %s%s %s", strings.Repeat(" ", indentSpaces), box, markdown.CleanTaskTitle(r.item.Text))
+				b.WriteString(selectedStyle.Render(raw) + "\n")
+			} else {
+				b.WriteString(fmt.Sprintf("  %s%s %s\n", treePrefix, box, content))
 			}
-			b.WriteString(line + "\n")
 		}
 	}
 
-	// Contextual prompt bar
+	// Contextual prompt
 	b.WriteString("\n")
 	switch m.mode {
 	case modeAdd:
-		secLabel := m.addSection
-		if secLabel == "" {
-			secLabel = "General"
-		}
-		b.WriteString(titleStyle.Render(fmt.Sprintf("Añadir en [%s]: ", secLabel)) + m.input.View() + "\n")
+		b.WriteString(titleStyle.Render(fmt.Sprintf("❯ Añadir en [%s/%s]: ", m.addDocKey, m.addSection)) + m.input.View() + "\n")
 	case modeEdit:
-		b.WriteString(titleStyle.Render("Editar: ") + m.input.View() + "\n")
+		b.WriteString(titleStyle.Render("❯ Editar: ") + m.input.View() + "\n")
 	case modeFilter:
-		b.WriteString(titleStyle.Render("Filtrar: ") + m.input.View() + "\n")
+		b.WriteString(titleStyle.Render("❯ /") + m.input.View() + "\n")
 	case modeConfirmDelete:
-		if len(vis) > 0 && m.cursor < len(vis) {
-			b.WriteString(errStyle.Render(fmt.Sprintf("¿Eliminar %q? (y/n)", vis[m.cursor].Text)) + "\n")
+		if len(visAll) > 0 && m.cursor < len(visAll) {
+			b.WriteString(errStyle.Render(fmt.Sprintf("¿Eliminar %q? (y/n)", markdown.CleanTaskTitle(visAll[m.cursor].item.Text))) + "\n")
 		}
 	}
 
-	// Sync status line
-	var statusLine string
+	// Sync status
 	if m.statusErr != "" {
-		statusLine = errStyle.Render("✗ " + m.statusErr)
+		b.WriteString(errStyle.Render("✗ "+m.statusErr) + "\n")
 	} else if m.syncing {
-		statusLine = lipgloss.NewStyle().Foreground(colorYellow).Render("↻ " + m.statusInfo)
+		b.WriteString(lipgloss.NewStyle().Foreground(colorYellow).Render("↻ "+m.statusInfo) + "\n")
 	} else if !m.lastSynced.IsZero() {
-		statusLine = okStyle.Render("● Sincronizado " + m.lastSynced.Format("15:04:05"))
+		b.WriteString(okStyle.Render("● "+m.statusInfo+" "+m.lastSynced.Format("15:04:05")) + "\n")
 	} else {
-		statusLine = mutedStyle.Render("○ Listo")
+		b.WriteString(mutedStyle.Render("○ Listo") + "\n")
 	}
-	b.WriteString(statusLine + "\n")
 
-	// Help bar
-	help := "j/k mover · space marcar · a añadir · e editar · d borrar · / filtrar · h ocultar hechas · r sync · c config · q salir"
-	b.WriteString(mutedStyle.Render(help))
-
+	b.WriteString(mutedStyle.Render("1-5/tab vistas · j/k mover · space marcar · a añadir · e editar · d borrar · / filtrar · h hechas · r sync · q salir"))
 	return "\n" + b.String() + "\n"
 }
 
 func (m Model) viewSetup() string {
 	var b strings.Builder
-	b.WriteString(titleStyle.Render("Configuración de Obsidian ToDo (GitHub API)") + "\n")
-	b.WriteString(mutedStyle.Render("Se guardará en ~/.config/obsidian-todo/config.json (solo en tu equipo)") + "\n\n")
+	b.WriteString(titleStyle.Render("❯ config.json — Obsidian ToDo (GitHub API)") + "\n")
+	b.WriteString(mutedStyle.Render("Guardado localmente en ~/.config/obsidian-todo/config.json (0600)") + "\n\n")
 
-	names := []string{"GitHub Owner", "Repositorio ", "Rama        ", "Ruta nota   ", "GitHub PAT  "}
+	names := []string{"owner ", "repo  ", "branch", "path  ", "token "}
 	for i, inp := range m.setupInputs {
 		cursor := "  "
 		if i == m.setupFocus {

@@ -15,6 +15,11 @@ export interface RemoteFile {
   etag?: string;
 }
 
+export type FetchResult =
+  | { status: 'ok'; file: RemoteFile }
+  | { status: 'not_modified' }
+  | { status: 'not_found' };
+
 export class GitHubConflictError extends Error {
   constructor() {
     super('GitHub 409 Conflict');
@@ -41,8 +46,8 @@ function decodeBase64Utf8(b64: string): string {
   return new TextDecoder().decode(bytes);
 }
 
-function contentsUrl(cfg: GitHubConfig): string {
-  const cleanPath = cfg.path.replace(/^\/+/, '');
+function contentsUrl(cfg: GitHubConfig, filePath: string): string {
+  const cleanPath = filePath.replace(/^\/+/, '');
   const encodedPath = cleanPath.split('/').map(encodeURIComponent).join('/');
   return `https://api.github.com/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}/contents/${encodedPath}`;
 }
@@ -65,19 +70,12 @@ async function parseError(resp: Response): Promise<string> {
   return `HTTP ${resp.status}`;
 }
 
-export async function fetchRemoteFile(cfg: GitHubConfig): Promise<RemoteFile> {
-  const res = await fetchRemoteFileIfModified(cfg);
-  if (!res) {
-    throw new Error('Respuesta inesperada 304 sin ETag');
-  }
-  return res;
-}
-
-export async function fetchRemoteFileIfModified(
+export async function fetchFile(
   cfg: GitHubConfig,
+  filePath: string,
   etag?: string
-): Promise<RemoteFile | null> {
-  const url = `${contentsUrl(cfg)}?ref=${encodeURIComponent(cfg.branch || 'main')}`;
+): Promise<FetchResult> {
+  const url = `${contentsUrl(cfg, filePath)}?ref=${encodeURIComponent(cfg.branch || 'main')}`;
   const reqHeaders = headers(cfg);
   if (etag) {
     reqHeaders['If-None-Match'] = etag;
@@ -90,84 +88,102 @@ export async function fetchRemoteFileIfModified(
   });
 
   if (resp.status === 304) {
-    return null;
+    return { status: 'not_modified' };
   }
-
+  if (resp.status === 404) {
+    return { status: 'not_found' };
+  }
   if (!resp.ok) {
-    throw new Error(`Error al leer GitHub (${resp.status}): ${await parseError(resp)}`);
+    throw new Error(`Error al leer ${filePath} (${resp.status}): ${await parseError(resp)}`);
   }
 
   const data = (await resp.json()) as { content: string; sha: string; path: string };
   return {
-    content: decodeBase64Utf8(data.content),
-    sha: data.sha,
-    path: data.path,
-    etag: resp.headers.get('etag') || undefined,
+    status: 'ok',
+    file: {
+      content: decodeBase64Utf8(data.content),
+      sha: data.sha,
+      path: data.path,
+      etag: resp.headers.get('etag') || undefined,
+    },
   };
 }
 
-export async function updateRemoteFile(
+export async function upsertFile(
   cfg: GitHubConfig,
+  filePath: string,
   content: string,
   sha: string,
   message: string
 ): Promise<string> {
-  const resp = await fetch(contentsUrl(cfg), {
+  const payload: Record<string, string> = {
+    message,
+    content: encodeBase64Utf8(content),
+    branch: cfg.branch || 'main',
+  };
+  if (sha) {
+    payload.sha = sha;
+  }
+
+  const resp = await fetch(contentsUrl(cfg, filePath), {
     method: 'PUT',
     headers: {
       ...headers(cfg),
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({
-      message,
-      content: encodeBase64Utf8(content),
-      sha,
-      branch: cfg.branch || 'main',
-    }),
+    body: JSON.stringify(payload),
   });
 
   if (resp.status === 409 || resp.status === 422) {
     throw new GitHubConflictError();
   }
   if (!resp.ok) {
-    throw new Error(`Error al guardar en GitHub (${resp.status}): ${await parseError(resp)}`);
+    throw new Error(`Error al guardar ${filePath} (${resp.status}): ${await parseError(resp)}`);
   }
 
   const data = (await resp.json()) as { content: { sha: string } };
   return data.content.sha;
 }
 
-function commitMessageForOps(ops: TaskOp[]): string {
+function commitMessageForOps(filePath: string, ops: TaskOp[]): string {
+  const label = filePath.split('/').pop() || filePath;
   if (ops.length === 1) {
     const op = ops[0];
-    if (op.kind === 'toggle') return op.done ? 'todo(mobile): complete task' : 'todo(mobile): reopen task';
-    if (op.kind === 'add') return 'todo(mobile): add task';
-    if (op.kind === 'edit') return 'todo(mobile): edit task';
-    if (op.kind === 'delete') return 'todo(mobile): delete task';
+    if (op.kind === 'toggle') return `todo(${label}): ${op.done ? 'complete' : 'reopen'} task`;
+    if (op.kind === 'add') return `todo(${label}): add task`;
+    if (op.kind === 'edit') return `todo(${label}): update task`;
+    if (op.kind === 'delete') return `todo(${label}): delete task`;
   }
-  return `todo(mobile): sync ${ops.length} changes`;
+  return `todo(${label}): sync ${ops.length} changes`;
 }
 
-export async function syncOpsWithGitHub(
+export async function syncFileOps(
   cfg: GitHubConfig,
+  filePath: string,
   baseContent: string,
   baseSha: string,
-  ops: TaskOp[]
+  ops: TaskOp[],
+  defaultTemplate = ''
 ): Promise<RemoteFile> {
   if (ops.length === 0) {
-    return { content: baseContent, sha: baseSha, path: cfg.path };
+    return { content: baseContent, sha: baseSha, path: filePath };
   }
 
   let currentContent = baseContent;
   let currentSha = baseSha;
-  const msg = commitMessageForOps(ops);
+  const msg = commitMessageForOps(filePath, ops);
 
   const maxAttempts = 4;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (attempt > 0 || !currentSha) {
-      const latest = await fetchRemoteFile(cfg);
-      currentContent = latest.content;
-      currentSha = latest.sha;
+      const res = await fetchFile(cfg, filePath);
+      if (res.status === 'ok') {
+        currentContent = res.file.content;
+        currentSha = res.file.sha;
+      } else if (res.status === 'not_found') {
+        currentContent = defaultTemplate;
+        currentSha = '';
+      }
     }
 
     const doc = MarkdownDocument.parse(currentContent);
@@ -175,11 +191,11 @@ export async function syncOpsWithGitHub(
     const nextContent = doc.serialize();
 
     try {
-      const newSha = await updateRemoteFile(cfg, nextContent, currentSha, msg);
+      const newSha = await upsertFile(cfg, filePath, nextContent, currentSha, msg);
       return {
         content: nextContent,
         sha: newSha,
-        path: cfg.path,
+        path: filePath,
       };
     } catch (err) {
       if (err instanceof GitHubConflictError) {
@@ -189,5 +205,57 @@ export async function syncOpsWithGitHub(
     }
   }
 
-  throw new Error('No se pudo sincronizar tras varios reintentos por conflicto concurrente.');
+  throw new Error(`No se pudo sincronizar ${filePath} tras varios reintentos.`);
+}
+
+const LOG_HEADER = '# Log\n\n';
+
+/**
+ * Prepends a log entry line (newest first) into `_Log.md` with automatic conflict retry.
+ */
+export async function prependLogEntry(
+  cfg: GitHubConfig,
+  logPath: string,
+  entryLine: string
+): Promise<RemoteFile> {
+  const maxAttempts = 4;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const res = await fetchFile(cfg, logPath);
+    let content = LOG_HEADER;
+    let sha = '';
+    if (res.status === 'ok') {
+      content = res.file.content;
+      sha = res.file.sha;
+    }
+
+    // Avoid duplicate identical line at top
+    if (content.includes(entryLine)) {
+      return { content, sha, path: logPath };
+    }
+
+    let nextContent: string;
+    if (content.startsWith('#')) {
+      const firstNl = content.indexOf('\n');
+      if (firstNl === -1) {
+        nextContent = `${content}\n\n${entryLine}\n`;
+      } else {
+        const header = content.slice(0, firstNl + 1);
+        const rest = content.slice(firstNl + 1).replace(/^\r?\n+/, '');
+        nextContent = `${header}\n${entryLine}\n${rest}`;
+      }
+    } else {
+      nextContent = `${LOG_HEADER}${entryLine}\n${content}`;
+    }
+
+    try {
+      const newSha = await upsertFile(cfg, logPath, nextContent, sha, 'todo(_Log.md): log activity');
+      return { content: nextContent, sha: newSha, path: logPath };
+    } catch (err) {
+      if (err instanceof GitHubConflictError) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error('No se pudo escribir en _Log.md tras varios reintentos.');
 }

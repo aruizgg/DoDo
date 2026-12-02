@@ -1,14 +1,36 @@
 import type { GitHubConfig } from './github';
 import type { TaskOp } from './markdown';
 
+export type DocKey = 'todo' | 'routines' | 'recurring' | 'log';
+
 const CONFIG_KEY = 'obsidian_todo_config_v1';
-const CACHE_KEY = 'obsidian_todo_cache_v1';
-const QUEUE_KEY = 'obsidian_todo_queue_v1';
+const MULTI_CACHE_KEY = 'obsidian_todo_multicache_v2';
+const MULTI_QUEUE_KEY = 'obsidian_todo_multiqueue_v2';
 
 export interface CachedDoc {
   content: string;
   sha: string;
   updatedAt: number;
+}
+
+export type MultiCache = Record<DocKey, CachedDoc>;
+export type MultiQueue = Record<'todo' | 'routines' | 'recurring', TaskOp[]>;
+
+export function emptyCache(): MultiCache {
+  return {
+    todo: { content: '', sha: '', updatedAt: 0 },
+    routines: { content: '', sha: '', updatedAt: 0 },
+    recurring: { content: '', sha: '', updatedAt: 0 },
+    log: { content: '', sha: '', updatedAt: 0 },
+  };
+}
+
+export function emptyQueue(): MultiQueue {
+  return {
+    todo: [],
+    routines: [],
+    recurring: [],
+  };
 }
 
 export function loadConfig(): GitHubConfig {
@@ -44,30 +66,32 @@ export function saveConfig(cfg: GitHubConfig): void {
   localStorage.setItem(CONFIG_KEY, JSON.stringify(cfg));
 }
 
-export function loadCache(): CachedDoc | null {
+export function loadMultiCache(): MultiCache {
   try {
-    const raw = localStorage.getItem(CACHE_KEY);
-    if (!raw) return null;
-    return JSON.parse(raw) as CachedDoc;
+    const raw = localStorage.getItem(MULTI_CACHE_KEY);
+    if (!raw) return emptyCache();
+    const parsed = JSON.parse(raw) as Partial<MultiCache>;
+    return { ...emptyCache(), ...parsed };
   } catch {
-    return null;
+    return emptyCache();
   }
 }
 
-export function saveCache(cache: CachedDoc): void {
-  localStorage.setItem(CACHE_KEY, JSON.stringify(cache));
+export function saveMultiCache(cache: MultiCache): void {
+  localStorage.setItem(MULTI_CACHE_KEY, JSON.stringify(cache));
 }
 
-export function loadQueue(): TaskOp[] {
+export function loadMultiQueue(): MultiQueue {
   try {
-    const raw = localStorage.getItem(QUEUE_KEY);
-    if (!raw) return [];
-    return JSON.parse(raw) as TaskOp[];
+    const raw = localStorage.getItem(MULTI_QUEUE_KEY);
+    if (!raw) return emptyQueue();
+    const parsed = JSON.parse(raw) as Partial<MultiQueue>;
+    return { ...emptyQueue(), ...parsed };
   } catch {
-    return [];
+    return emptyQueue();
   }
 }
 
-export function saveQueue(ops: TaskOp[]): void {
-  localStorage.setItem(QUEUE_KEY, JSON.stringify(ops));
+export function saveMultiQueue(queue: MultiQueue): void {
+  localStorage.setItem(MULTI_QUEUE_KEY, JSON.stringify(queue));
 }

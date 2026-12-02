@@ -49,8 +49,8 @@ func NewClient(cfg config.Config) *Client {
 	}
 }
 
-func (c *Client) contentsURL() string {
-	segments := strings.Split(strings.TrimPrefix(c.cfg.Path, "/"), "/")
+func (c *Client) contentsURLFor(filePath string) string {
+	segments := strings.Split(strings.TrimPrefix(filePath, "/"), "/")
 	for i, s := range segments {
 		segments[i] = url.PathEscape(s)
 	}
@@ -85,16 +85,9 @@ type contentsPutResponse struct {
 	} `json:"content"`
 }
 
-// Fetch retrieves the latest version of the configured Markdown file from GitHub.
-func (c *Client) Fetch(ctx context.Context) (RemoteFile, error) {
-	return c.FetchIfModified(ctx, "")
-}
-
-// FetchIfModified retrieves the file using conditional GET (If-None-Match).
-// If the remote file has not changed since the given ETag, it returns ErrNotModified
-// without consuming GitHub API rate-limit quota.
-func (c *Client) FetchIfModified(ctx context.Context, etag string) (RemoteFile, error) {
-	reqURL := c.contentsURL()
+// FetchFile retrieves a file using optional conditional GET (If-None-Match).
+func (c *Client) FetchFile(ctx context.Context, filePath, etag string) (RemoteFile, error) {
+	reqURL := c.contentsURLFor(filePath)
 	if c.cfg.Branch != "" {
 		reqURL += "?ref=" + url.QueryEscape(c.cfg.Branch)
 	}
@@ -127,7 +120,7 @@ func (c *Client) FetchIfModified(ctx context.Context, etag string) (RemoteFile, 
 		return RemoteFile{}, ErrNotFound
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return RemoteFile{}, fmt.Errorf("github GET %d: %s", resp.StatusCode, extractErrorMessage(body))
+		return RemoteFile{}, fmt.Errorf("github GET %s (%d): %s", filePath, resp.StatusCode, extractErrorMessage(body))
 	}
 
 	var parsed contentsGetResponse
@@ -149,8 +142,8 @@ func (c *Client) FetchIfModified(ctx context.Context, etag string) (RemoteFile, 
 	}, nil
 }
 
-// Update writes new content using optimistic locking via the file's SHA.
-func (c *Client) Update(ctx context.Context, content, sha, message string) (string, error) {
+// UpsertFile creates (if sha == "") or updates a file using optimistic locking.
+func (c *Client) UpsertFile(ctx context.Context, filePath, content, sha, message string) (string, error) {
 	payload := contentsPutRequest{
 		Message: message,
 		Content: base64.StdEncoding.EncodeToString([]byte(content)),
@@ -162,7 +155,7 @@ func (c *Client) Update(ctx context.Context, content, sha, message string) (stri
 		return "", err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.contentsURL(), bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.contentsURLFor(filePath), bytes.NewReader(raw))
 	if err != nil {
 		return "", err
 	}
@@ -184,7 +177,7 @@ func (c *Client) Update(ctx context.Context, content, sha, message string) (stri
 		return "", ErrConflict
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("github PUT %d: %s", resp.StatusCode, extractErrorMessage(body))
+		return "", fmt.Errorf("github PUT %s (%d): %s", filePath, resp.StatusCode, extractErrorMessage(body))
 	}
 
 	var parsed contentsPutResponse
@@ -194,12 +187,10 @@ func (c *Client) Update(ctx context.Context, content, sha, message string) (stri
 	return parsed.Content.SHA, nil
 }
 
-// SyncOps applies atomic task operations against the remote file.
-// If another device modified the file concurrently (409 Conflict), it automatically
-// fetches the latest version, replays the operations cleanly, and retries up to 3 times.
-func (c *Client) SyncOps(ctx context.Context, baseContent, baseSHA string, ops []markdown.Op, commitMsg string) (RemoteFile, error) {
+// SyncFileOps applies atomic task operations against any file path with automatic 409 rebase.
+func (c *Client) SyncFileOps(ctx context.Context, filePath, baseContent, baseSHA string, ops []markdown.Op, commitMsg, defaultTemplate string) (RemoteFile, error) {
 	if len(ops) == 0 {
-		return RemoteFile{Content: baseContent, SHA: baseSHA, Path: c.cfg.Path}, nil
+		return RemoteFile{Content: baseContent, SHA: baseSHA, Path: filePath}, nil
 	}
 
 	currentContent := baseContent
@@ -208,24 +199,28 @@ func (c *Client) SyncOps(ctx context.Context, baseContent, baseSHA string, ops [
 	const maxAttempts = 4
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 || currentSHA == "" {
-			latest, err := c.Fetch(ctx)
-			if err != nil {
+			latest, err := c.FetchFile(ctx, filePath, "")
+			if err == nil {
+				currentContent = latest.Content
+				currentSHA = latest.SHA
+			} else if errors.Is(err, ErrNotFound) {
+				currentContent = defaultTemplate
+				currentSHA = ""
+			} else {
 				return RemoteFile{}, err
 			}
-			currentContent = latest.Content
-			currentSHA = latest.SHA
 		}
 
 		doc := markdown.Parse(currentContent)
 		doc.ApplyOps(ops)
 		nextContent := doc.Serialize()
 
-		newSHA, err := c.Update(ctx, nextContent, currentSHA, commitMsg)
+		newSHA, err := c.UpsertFile(ctx, filePath, nextContent, currentSHA, commitMsg)
 		if err == nil {
 			return RemoteFile{
 				Content: nextContent,
 				SHA:     newSHA,
-				Path:    c.cfg.Path,
+				Path:    filePath,
 			}, nil
 		}
 		if errors.Is(err, ErrConflict) {
@@ -234,14 +229,59 @@ func (c *Client) SyncOps(ctx context.Context, baseContent, baseSHA string, ops [
 		return RemoteFile{}, err
 	}
 
-	return RemoteFile{}, fmt.Errorf("failed to sync after %d conflict retries", maxAttempts)
+	return RemoteFile{}, fmt.Errorf("failed to sync %s after %d conflict retries", filePath, maxAttempts)
+}
+
+const logHeader = "# Log\n\n"
+
+// PrependLogEntry prepends a log line (newest first) into _Log.md with automatic conflict retry.
+func (c *Client) PrependLogEntry(ctx context.Context, logPath, entryLine string) (RemoteFile, error) {
+	const maxAttempts = 4
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		content := logHeader
+		sha := ""
+		latest, err := c.FetchFile(ctx, logPath, "")
+		if err == nil {
+			content = latest.Content
+			sha = latest.SHA
+		} else if !errors.Is(err, ErrNotFound) {
+			return RemoteFile{}, err
+		}
+
+		if strings.Contains(content, entryLine) {
+			return RemoteFile{Content: content, SHA: sha, Path: logPath}, nil
+		}
+
+		var nextContent string
+		if strings.HasPrefix(content, "#") {
+			if idx := strings.Index(content, "\n"); idx >= 0 {
+				header := content[:idx+1]
+				rest := strings.TrimLeft(content[idx+1:], "\r\n")
+				nextContent = header + "\n" + entryLine + "\n" + rest
+			} else {
+				nextContent = content + "\n\n" + entryLine + "\n"
+			}
+		} else {
+			nextContent = logHeader + entryLine + "\n" + content
+		}
+
+		newSHA, err := c.UpsertFile(ctx, logPath, nextContent, sha, "todo(_Log.md): log activity")
+		if err == nil {
+			return RemoteFile{Content: nextContent, SHA: newSHA, Path: logPath}, nil
+		}
+		if errors.Is(err, ErrConflict) {
+			continue
+		}
+		return RemoteFile{}, err
+	}
+	return RemoteFile{}, errors.New("failed to append to _Log.md after conflict retries")
 }
 
 func (c *Client) setHeaders(req *http.Request) {
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("Authorization", "Bearer "+c.cfg.Token)
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("User-Agent", "obsidian-todo-tui/1.0")
+	req.Header.Set("User-Agent", "obsidian-todo-tui/2.0")
 }
 
 func extractErrorMessage(body []byte) string {

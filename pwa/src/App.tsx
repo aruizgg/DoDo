@@ -1,89 +1,210 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CornerDownLeft,
   Eye,
   EyeOff,
   Pencil,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings,
   Trash2,
   X,
-  CornerDownLeft,
 } from 'lucide-react';
 import { SettingsModal } from './components/SettingsModal';
 import {
-  fetchRemoteFile,
-  fetchRemoteFileIfModified,
-  syncOpsWithGitHub,
+  fetchFile,
+  prependLogEntry,
+  syncFileOps,
+  upsertFile,
   type GitHubConfig,
 } from './lib/github';
 import { MarkdownDocument, taskToRef, type TaskItem, type TaskOp } from './lib/markdown';
 import {
+  deriveSiblingPath,
+  extractDueDate,
+  getLastResetDate,
+  isTaskDueOrOverdue,
+  rescheduleTaskText,
+  resetRoutinesContent,
+  setLastResetDate,
+  todayIso,
+} from './lib/recurrence';
+import {
+  emptyCache,
   isConfigValid,
-  loadCache,
   loadConfig,
-  loadQueue,
-  saveCache,
+  loadMultiCache,
+  loadMultiQueue,
   saveConfig,
-  saveQueue,
+  saveMultiCache,
+  saveMultiQueue,
+  type DocKey,
+  type MultiCache,
+  type MultiQueue,
 } from './lib/storage';
 import { parseTaskDisplay } from './lib/taskDisplay';
 
 type SyncState = 'idle' | 'syncing' | 'synced' | 'offline' | 'error';
+type ActiveTab = 'hoy' | 'rutinas' | 'recurrentes' | 'todo' | 'log';
+type EditableDocKey = 'todo' | 'routines' | 'recurring';
+
+const DEFAULT_ROUTINES_TEMPLATE = `---\nlast_reset: ${todayIso()}\n---\n\n## Rutina Diaria\n`;
+const DEFAULT_RECURRING_TEMPLATE = `## Semanales\n\n## Mensuales\n`;
+
+interface DisplayGroup {
+  id: string;
+  docKey: EditableDocKey;
+  title: string;
+  badgeColor: string;
+  items: TaskItem[];
+}
 
 export function App() {
   const [cfg, setCfg] = useState<GitHubConfig>(() => loadConfig());
   const [showSettings, setShowSettings] = useState<boolean>(() => !isConfigValid(loadConfig()));
 
-  const [baseContent, setBaseContent] = useState<string>(() => loadCache()?.content || '');
-  const [baseSha, setBaseSha] = useState<string>(() => loadCache()?.sha || '');
-  const [pendingOps, setPendingOps] = useState<TaskOp[]>(() => loadQueue());
+  const [cache, setCache] = useState<MultiCache>(() => loadMultiCache());
+  const [queues, setQueues] = useState<MultiQueue>(() => loadMultiQueue());
 
   const [syncState, setSyncState] = useState<SyncState>('idle');
   const [syncError, setSyncError] = useState<string>('');
+  const [toast, setToast] = useState<string>('');
   const [isOnline, setIsOnline] = useState<boolean>(() => navigator.onLine);
 
+  const [activeTab, setActiveTab] = useState<ActiveTab>('hoy');
   const [hideDone, setHideDone] = useState<boolean>(false);
   const [filter, setFilter] = useState<string>('');
   const [showSearch, setShowSearch] = useState<boolean>(false);
-  const [activeSection, setActiveSection] = useState<string>('__ALL__');
 
   const [newTaskText, setNewTaskText] = useState<string>('');
-  const [newTaskSection, setNewTaskSection] = useState<string>('');
+  const [newTargetDoc, setNewTargetDoc] = useState<EditableDocKey>('todo');
+  const [newTargetSection, setNewTargetSection] = useState<string>('');
 
-  const [editingLine, setEditingLine] = useState<number | null>(null);
+  const [editingKey, setEditingKey] = useState<string | null>(null);
   const [editingText, setEditingText] = useState<string>('');
 
   const syncInFlightRef = useRef<boolean>(false);
   const bgPollingRef = useRef<boolean>(false);
-  const etagRef = useRef<string | undefined>(undefined);
+  const etagsRef = useRef<Record<DocKey, string | undefined>>({
+    todo: undefined,
+    routines: undefined,
+    recurring: undefined,
+    log: undefined,
+  });
   const debounceTimerRef = useRef<number | null>(null);
-  const pendingOpsRef = useRef<TaskOp[]>(pendingOps);
-  const baseContentRef = useRef<string>(baseContent);
-  const baseShaRef = useRef<string>(baseSha);
+  const toastTimerRef = useRef<number | null>(null);
 
-  pendingOpsRef.current = pendingOps;
-  baseContentRef.current = baseContent;
-  baseShaRef.current = baseSha;
+  const cacheRef = useRef<MultiCache>(cache);
+  const queuesRef = useRef<MultiQueue>(queues);
+  cacheRef.current = cache;
+  queuesRef.current = queues;
 
-  const doc = useMemo(() => {
-    const parsed = MarkdownDocument.parse(baseContent);
-    if (pendingOps.length > 0) {
-      parsed.applyOps(pendingOps);
-    }
-    return parsed;
-  }, [baseContent, pendingOps]);
+  const paths = useMemo(
+    () => ({
+      todo: cfg.path || '_ToDo.md',
+      routines: deriveSiblingPath(cfg.path || '_ToDo.md', '_Rutinas.md'),
+      recurring: deriveSiblingPath(cfg.path || '_ToDo.md', '_Recurrentes.md'),
+      log: deriveSiblingPath(cfg.path || '_ToDo.md', '_Log.md'),
+    }),
+    [cfg.path]
+  );
 
-  const allTasks = useMemo(() => doc.tasks(), [doc]);
-  const sections = useMemo(() => doc.sections(), [doc]);
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(''), 3200);
+  }, []);
 
-  useEffect(() => {
-    if (!newTaskSection && sections.length > 0) {
-      setNewTaskSection(sections[0]);
-    }
-  }, [sections, newTaskSection]);
+  // Derived optimistic documents
+  const todoDoc = useMemo(() => {
+    const d = MarkdownDocument.parse(cache.todo.content);
+    if (queues.todo.length > 0) d.applyOps(queues.todo);
+    return d;
+  }, [cache.todo.content, queues.todo]);
 
-  const flushQueue = useCallback(
+  const routinesDoc = useMemo(() => {
+    const d = MarkdownDocument.parse(cache.routines.content);
+    if (queues.routines.length > 0) d.applyOps(queues.routines);
+    return d;
+  }, [cache.routines.content, queues.routines]);
+
+  const recurringDoc = useMemo(() => {
+    const d = MarkdownDocument.parse(cache.recurring.content);
+    if (queues.recurring.length > 0) d.applyOps(queues.recurring);
+    return d;
+  }, [cache.recurring.content, queues.recurring]);
+
+  const updateCacheEntry = useCallback((key: DocKey, content: string, sha: string) => {
+    setCache((prev) => {
+      const next: MultiCache = {
+        ...prev,
+        [key]: { content, sha, updatedAt: Date.now() },
+      };
+      saveMultiCache(next);
+      return next;
+    });
+  }, []);
+
+  // Auto-reset `_Rutinas.md` once per new calendar day and log previous day's summary
+  const checkDailyRoutineReset = useCallback(
+    async (activeCfg: GitHubConfig, content: string, sha: string) => {
+      if (!content.trim() || !sha) return;
+      const today = todayIso();
+      const lastReset = getLastResetDate(content);
+
+      if (!lastReset) {
+        // First time: stamp today's date in frontmatter without wiping checkboxes
+        const stamped = setLastResetDate(content, today);
+        try {
+          const newSha = await upsertFile(
+            activeCfg,
+            paths.routines,
+            stamped,
+            sha,
+            'todo(_Rutinas.md): init last_reset'
+          );
+          etagsRef.current.routines = undefined;
+          updateCacheEntry('routines', stamped, newSha);
+        } catch {
+          // ignore concurrent stamp
+        }
+        return;
+      }
+
+      if (lastReset < today) {
+        const { resetContent, completedNames, totalCount, prevDate } = resetRoutinesContent(
+          content,
+          today
+        );
+        try {
+          const newSha = await upsertFile(
+            activeCfg,
+            paths.routines,
+            resetContent,
+            sha,
+            `todo(_Rutinas.md): daily reset (${today})`
+          );
+          etagsRef.current.routines = undefined;
+          updateCacheEntry('routines', resetContent, newSha);
+
+          if (completedNames.length > 0) {
+            const logDate = prevDate || lastReset;
+            const entry = `- ${logDate} | rutinas: ${completedNames.length}/${totalCount} | ${completedNames.join(', ')}`;
+            const logFile = await prependLogEntry(activeCfg, paths.log, entry);
+            etagsRef.current.log = undefined;
+            updateCacheEntry('log', logFile.content, logFile.sha);
+          }
+          showToast(`↻ Rutinas reseteadas para ${today}`);
+        } catch {
+          // If 409, another device already reset it today — next poll picks it up cleanly
+        }
+      }
+    },
+    [paths.log, paths.routines, showToast, updateCacheEntry]
+  );
+
+  const flushAll = useCallback(
     async (activeCfg: GitHubConfig = cfg) => {
       if (!isConfigValid(activeCfg) || syncInFlightRef.current) return;
       if (!navigator.onLine) {
@@ -91,41 +212,71 @@ export function App() {
         return;
       }
 
-      const opsToSync = [...pendingOpsRef.current];
       syncInFlightRef.current = true;
       setSyncState('syncing');
       setSyncError('');
 
       try {
-        if (opsToSync.length === 0) {
-          const remote = await fetchRemoteFile(activeCfg);
-          setBaseContent(remote.content);
-          setBaseSha(remote.sha);
-          etagRef.current = remote.etag;
-          saveCache({ content: remote.content, sha: remote.sha, updatedAt: Date.now() });
-          setSyncState('synced');
-        } else {
-          const updated = await syncOpsWithGitHub(
-            activeCfg,
-            baseContentRef.current,
-            baseShaRef.current,
-            opsToSync
-          );
-          const remaining = pendingOpsRef.current.slice(opsToSync.length);
-          setBaseContent(updated.content);
-          setBaseSha(updated.sha);
-          etagRef.current = undefined;
-          setPendingOps(remaining);
-          saveCache({ content: updated.content, sha: updated.sha, updatedAt: Date.now() });
-          saveQueue(remaining);
-
-          if (remaining.length > 0) {
-            syncInFlightRef.current = false;
-            void flushQueue(activeCfg);
-            return;
+        // 1. Flush any queued writes per editable file
+        const editableKeys: EditableDocKey[] = ['todo', 'routines', 'recurring'];
+        for (const key of editableKeys) {
+          const ops = [...queuesRef.current[key]];
+          if (ops.length > 0) {
+            const template =
+              key === 'routines'
+                ? DEFAULT_ROUTINES_TEMPLATE
+                : key === 'recurring'
+                  ? DEFAULT_RECURRING_TEMPLATE
+                  : '';
+            const updated = await syncFileOps(
+              activeCfg,
+              paths[key],
+              cacheRef.current[key].content,
+              cacheRef.current[key].sha,
+              ops,
+              template
+            );
+            etagsRef.current[key] = undefined;
+            updateCacheEntry(key, updated.content, updated.sha);
+            setQueues((prev) => {
+              const next: MultiQueue = {
+                ...prev,
+                [key]: prev[key].slice(ops.length),
+              };
+              saveMultiQueue(next);
+              return next;
+            });
           }
-          setSyncState('synced');
         }
+
+        // 2. Fetch latest versions of all 4 files in parallel
+        const allKeys: DocKey[] = ['todo', 'routines', 'recurring', 'log'];
+        const results = await Promise.all(
+          allKeys.map(async (key) => ({
+            key,
+            res: await fetchFile(activeCfg, paths[key]),
+          }))
+        );
+
+        let routinesToCheck: { content: string; sha: string } | null = null;
+        for (const { key, res } of results) {
+          if (res.status === 'ok') {
+            etagsRef.current[key] = res.file.etag;
+            updateCacheEntry(key, res.file.content, res.file.sha);
+            if (key === 'routines') {
+              routinesToCheck = { content: res.file.content, sha: res.file.sha };
+            }
+          } else if (res.status === 'not_found') {
+            etagsRef.current[key] = undefined;
+            updateCacheEntry(key, '', '');
+          }
+        }
+
+        if (routinesToCheck) {
+          await checkDailyRoutineReset(activeCfg, routinesToCheck.content, routinesToCheck.sha);
+        }
+
+        setSyncState('synced');
       } catch (err) {
         setSyncState(navigator.onLine ? 'error' : 'offline');
         setSyncError(err instanceof Error ? err.message : 'sync failed');
@@ -133,19 +284,20 @@ export function App() {
         syncInFlightRef.current = false;
       }
     },
-    [cfg]
+    [cfg, checkDailyRoutineReset, paths, updateCacheEntry]
   );
 
   useEffect(() => {
     if (isConfigValid(cfg)) {
-      void flushQueue(cfg);
+      void flushAll(cfg);
     }
-  }, [cfg, flushQueue]);
+  }, [cfg, flushAll]);
 
+  // 5-second silent background ETag polling across all files
   useEffect(() => {
     const onOnline = () => {
       setIsOnline(true);
-      void flushQueue();
+      void flushAll();
     };
     const onOffline = () => {
       setIsOnline(false);
@@ -153,33 +305,44 @@ export function App() {
     };
     const onVisibility = () => {
       if (document.visibilityState === 'visible' && isConfigValid(cfg)) {
-        void flushQueue();
+        void flushAll();
       }
     };
 
     const intervalId = window.setInterval(async () => {
+      const totalQueued =
+        queuesRef.current.todo.length +
+        queuesRef.current.routines.length +
+        queuesRef.current.recurring.length;
+
       if (
         document.visibilityState !== 'visible' ||
         !navigator.onLine ||
         !isConfigValid(cfg) ||
         syncInFlightRef.current ||
         bgPollingRef.current ||
-        pendingOpsRef.current.length > 0
+        totalQueued > 0
       ) {
         return;
       }
+
       bgPollingRef.current = true;
       try {
-        const remote = await fetchRemoteFileIfModified(cfg, etagRef.current);
-        if (remote && remote.sha !== baseShaRef.current) {
-          setBaseContent(remote.content);
-          setBaseSha(remote.sha);
-          etagRef.current = remote.etag;
-          saveCache({ content: remote.content, sha: remote.sha, updatedAt: Date.now() });
-          setSyncState('synced');
-        } else if (remote?.etag) {
-          etagRef.current = remote.etag;
-        }
+        const pollKeys: DocKey[] = ['todo', 'routines', 'recurring', 'log'];
+        await Promise.all(
+          pollKeys.map(async (key) => {
+            const res = await fetchFile(cfg, paths[key], etagsRef.current[key]);
+            if (res.status === 'ok') {
+              etagsRef.current[key] = res.file.etag;
+              if (res.file.sha !== cacheRef.current[key].sha) {
+                updateCacheEntry(key, res.file.content, res.file.sha);
+                if (key === 'routines') {
+                  void checkDailyRoutineReset(cfg, res.file.content, res.file.sha);
+                }
+              }
+            }
+          })
+        );
       } catch {
         // Silent background poll
       } finally {
@@ -196,13 +359,16 @@ export function App() {
       window.removeEventListener('offline', onOffline);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [cfg, flushQueue]);
+  }, [cfg, checkDailyRoutineReset, flushAll, paths, updateCacheEntry]);
 
   const enqueueOp = useCallback(
-    (op: TaskOp) => {
-      setPendingOps((prev) => {
-        const next = [...prev, op];
-        saveQueue(next);
+    (docKey: EditableDocKey, op: TaskOp) => {
+      setQueues((prev) => {
+        const next: MultiQueue = {
+          ...prev,
+          [docKey]: [...prev[docKey], op],
+        };
+        saveMultiQueue(next);
         return next;
       });
 
@@ -210,96 +376,265 @@ export function App() {
         window.clearTimeout(debounceTimerRef.current);
       }
       debounceTimerRef.current = window.setTimeout(() => {
-        void flushQueue();
-      }, 900);
+        void flushAll();
+      }, 850);
     },
-    [flushQueue]
+    [flushAll]
   );
 
-  const handleToggle = (task: TaskItem) => {
-    enqueueOp({
+  // Toggling a task:
+  // - In `_Recurrentes.md`: auto-reschedules 📅 to next cycle + logs completion in `_Log.md`!
+  // - In `_ToDo.md` / `_Rutinas.md`: normal toggle
+  const handleToggle = (docKey: EditableDocKey, task: TaskItem) => {
+    if (docKey === 'recurring' && !task.done) {
+      const today = todayIso();
+      const { nextText, nextDue } = rescheduleTaskText(task.text, today);
+      enqueueOp('recurring', {
+        kind: 'edit',
+        target: taskToRef(task),
+        newText: nextText,
+      });
+
+      const titleClean = parseTaskDisplay(task.text, false)
+        .segments.map((s) => s.text)
+        .join('')
+        .trim();
+      showToast(`✓ ${titleClean} → próxima: ${nextDue}`);
+
+      if (navigator.onLine && isConfigValid(cfg)) {
+        const entry = `- ${today} | recurrente: ${titleClean} (próxima: ${nextDue})`;
+        void prependLogEntry(cfg, paths.log, entry)
+          .then((logFile) => {
+            etagsRef.current.log = undefined;
+            updateCacheEntry('log', logFile.content, logFile.sha);
+          })
+          .catch(() => {
+            // non-blocking log write
+          });
+      }
+      return;
+    }
+
+    enqueueOp(docKey, {
       kind: 'toggle',
       target: taskToRef(task),
       done: !task.done,
     });
   };
 
+  // Sync quick-add target doc with active tab
+  useEffect(() => {
+    if (activeTab === 'rutinas') setNewTargetDoc('routines');
+    else if (activeTab === 'recurrentes') setNewTargetDoc('recurring');
+    else if (activeTab === 'todo' || activeTab === 'hoy') setNewTargetDoc('todo');
+  }, [activeTab]);
+
+  const targetSections = useMemo(() => {
+    if (newTargetDoc === 'routines') return routinesDoc.sections();
+    if (newTargetDoc === 'recurring') return recurringDoc.sections();
+    return todoDoc.sections();
+  }, [newTargetDoc, routinesDoc, recurringDoc, todoDoc]);
+
+  useEffect(() => {
+    if (targetSections.length > 0 && !targetSections.includes(newTargetSection)) {
+      setNewTargetSection(targetSections[0]);
+    } else if (targetSections.length === 0) {
+      setNewTargetSection('');
+    }
+  }, [targetSections, newTargetSection]);
+
   const handleAdd = (e: React.FormEvent) => {
     e.preventDefault();
     const text = newTaskText.trim();
     if (!text) return;
-    const targetSec =
-      activeSection !== '__ALL__' ? activeSection : newTaskSection || sections[0] || '';
-    enqueueOp({
+
+    const section = newTargetSection || targetSections[0] || '';
+    enqueueOp(newTargetDoc, {
       kind: 'add',
-      target: { section: targetSec, text: '', occurrence: 0 },
+      target: { section, text: '', occurrence: 0 },
       newText: text,
       done: false,
     });
     setNewTaskText('');
   };
 
-  const startEdit = (task: TaskItem) => {
-    setEditingLine(task.lineIndex);
+  const handleManualResetRoutines = async () => {
+    if (!cache.routines.content.trim()) return;
+    const today = todayIso();
+    const { resetContent, completedNames, totalCount } = resetRoutinesContent(
+      cache.routines.content,
+      today
+    );
+    try {
+      setSyncState('syncing');
+      const newSha = await upsertFile(
+        cfg,
+        paths.routines,
+        resetContent,
+        cache.routines.sha,
+        `todo(_Rutinas.md): manual reset (${today})`
+      );
+      etagsRef.current.routines = undefined;
+      updateCacheEntry('routines', resetContent, newSha);
+      if (completedNames.length > 0) {
+        const entry = `- ${today} | rutinas: ${completedNames.length}/${totalCount} | ${completedNames.join(', ')}`;
+        const logFile = await prependLogEntry(cfg, paths.log, entry);
+        etagsRef.current.log = undefined;
+        updateCacheEntry('log', logFile.content, logFile.sha);
+      }
+      setSyncState('synced');
+      showToast('↻ Rutinas reseteadas y guardadas en _Log.md');
+    } catch (err) {
+      setSyncState('error');
+      setSyncError(err instanceof Error ? err.message : 'Error al resetear');
+    }
+  };
+
+  const startEdit = (docKey: EditableDocKey, task: TaskItem) => {
+    setEditingKey(`${docKey}:${task.lineIndex}`);
     setEditingText(task.text);
   };
 
-  const commitEdit = (task: TaskItem) => {
+  const commitEdit = (docKey: EditableDocKey, task: TaskItem) => {
     const trimmed = editingText.trim();
-    setEditingLine(null);
+    setEditingKey(null);
     if (!trimmed || trimmed === task.text) return;
-    enqueueOp({
+    enqueueOp(docKey, {
       kind: 'edit',
       target: taskToRef(task),
       newText: trimmed,
     });
   };
 
-  const handleDelete = (task: TaskItem) => {
-    setEditingLine(null);
-    enqueueOp({
+  const handleDelete = (docKey: EditableDocKey, task: TaskItem) => {
+    setEditingKey(null);
+    enqueueOp(docKey, {
       kind: 'delete',
       target: taskToRef(task),
     });
   };
 
-  const visibleTasks = useMemo(() => {
-    const q = filter.trim().toLowerCase();
-    return allTasks.filter((t) => {
-      if (hideDone && t.done) return false;
-      if (activeSection !== '__ALL__' && t.section !== activeSection) return false;
-      if (q && !t.text.toLowerCase().includes(q) && !t.section.toLowerCase().includes(q)) {
-        return false;
-      }
-      return true;
-    });
-  }, [allTasks, hideDone, activeSection, filter]);
+  const filterTasks = useCallback(
+    (items: TaskItem[]) => {
+      const q = filter.trim().toLowerCase();
+      return items.filter((t) => {
+        if (hideDone && t.done) return false;
+        if (q && !t.text.toLowerCase().includes(q) && !t.section.toLowerCase().includes(q)) {
+          return false;
+        }
+        return true;
+      });
+    },
+    [filter, hideDone]
+  );
 
-  const groupedTasks = useMemo(() => {
-    const groups: { section: string; items: TaskItem[] }[] = [];
-    for (const task of visibleTasks) {
-      const last = groups[groups.length - 1];
-      if (last && last.section === task.section) {
-        last.items.push(task);
-      } else {
-        groups.push({ section: task.section, items: [task] });
+  const today = todayIso();
+
+  // Build visible groups depending on active tab
+  const displayGroups = useMemo<DisplayGroup[]>(() => {
+    const groups: DisplayGroup[] = [];
+
+    const pushDocSections = (
+      docKey: EditableDocKey,
+      items: TaskItem[],
+      badgeColor: string,
+      fallbackTitle: string
+    ) => {
+      const filtered = filterTasks(items);
+      const map = new Map<string, TaskItem[]>();
+      for (const item of filtered) {
+        const sec = item.section || fallbackTitle;
+        const arr = map.get(sec) || [];
+        arr.push(item);
+        map.set(sec, arr);
       }
+      for (const [title, secItems] of map.entries()) {
+        groups.push({
+          id: `${docKey}:${title}`,
+          docKey,
+          title,
+          badgeColor,
+          items: secItems,
+        });
+      }
+    };
+
+    if (activeTab === 'hoy') {
+      // 1. Due or overdue recurring tasks
+      const dueRecurring = recurringDoc
+        .tasks()
+        .filter((t) => isTaskDueOrOverdue(t.text, today));
+      const filteredDue = filterTasks(dueRecurring);
+      if (filteredDue.length > 0) {
+        groups.push({
+          id: 'recurring:due',
+          docKey: 'recurring',
+          title: 'toca hoy (recurrentes)',
+          badgeColor: 'text-[#bb9af7]',
+          items: filteredDue,
+        });
+      }
+
+      // 2. Daily routines
+      pushDocSections('routines', routinesDoc.tasks(), 'text-[#7dcfff]', 'rutina diaria');
+
+      // 3. ToDo tasks
+      pushDocSections('todo', todoDoc.tasks(), 'text-[#e0af68]', 'todo');
+    } else if (activeTab === 'rutinas') {
+      pushDocSections('routines', routinesDoc.tasks(), 'text-[#7dcfff]', 'rutina diaria');
+    } else if (activeTab === 'recurrentes') {
+      const sorted = [...recurringDoc.tasks()].sort((a, b) => {
+        const da = extractDueDate(a.text) || '9999-99-99';
+        const db = extractDueDate(b.text) || '9999-99-99';
+        return da.localeCompare(db);
+      });
+      pushDocSections('recurring', sorted, 'text-[#bb9af7]', 'recurrentes');
+    } else if (activeTab === 'todo') {
+      pushDocSections('todo', todoDoc.tasks(), 'text-[#e0af68]', 'todo');
     }
-    return groups;
-  }, [visibleTasks]);
 
-  const totalCount = allTasks.length;
-  const doneCount = allTasks.filter((t) => t.done).length;
-  const pendingCount = totalCount - doneCount;
-  const progressPct = totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0;
+    return groups;
+  }, [activeTab, filterTasks, recurringDoc, routinesDoc, today, todoDoc]);
+
+  // Metrics for header progress bar
+  const { openCount, doneCount, progressPct } = useMemo(() => {
+    const relevant =
+      activeTab === 'rutinas'
+        ? routinesDoc.tasks()
+        : activeTab === 'recurrentes'
+          ? recurringDoc.tasks()
+          : activeTab === 'todo'
+            ? todoDoc.tasks()
+            : [
+                ...routinesDoc.tasks(),
+                ...recurringDoc.tasks().filter((t) => isTaskDueOrOverdue(t.text, today)),
+                ...todoDoc.tasks(),
+              ];
+    const done = relevant.filter((t) => t.done).length;
+    const total = relevant.length;
+    return {
+      openCount: total - done,
+      doneCount: done,
+      progressPct: total > 0 ? Math.round((done / total) * 100) : 0,
+    };
+  }, [activeTab, recurringDoc, routinesDoc, today, todoDoc]);
+
+  const totalQueued = queues.todo.length + queues.routines.length + queues.recurring.length;
+
+  const logLines = useMemo(() => {
+    return cache.log.content
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith('- '));
+  }, [cache.log.content]);
 
   const handleSaveConfig = (nextCfg: GitHubConfig) => {
     saveConfig(nextCfg);
     setCfg(nextCfg);
     setShowSettings(false);
-    setBaseSha('');
-    etagRef.current = undefined;
-    void flushQueue(nextCfg);
+    setCache(emptyCache());
+    etagsRef.current = { todo: undefined, routines: undefined, recurring: undefined, log: undefined };
+    void flushAll(nextCfg);
   };
 
   const syncDotColor =
@@ -311,6 +646,14 @@ export function App() {
           ? 'bg-[#7aa2f7] animate-pulse'
           : 'bg-[#9ece6a]';
 
+  const tabs: { id: ActiveTab; label: string }[] = [
+    { id: 'hoy', label: 'hoy' },
+    { id: 'rutinas', label: 'rutinas' },
+    { id: 'recurrentes', label: 'recurrentes' },
+    { id: 'todo', label: 'todo' },
+    { id: 'log', label: 'log' },
+  ];
+
   return (
     <div className="mx-auto flex min-h-dvh max-w-xl flex-col bg-[#0f111a] font-mono text-[#c0caf5]">
       {/* Omarchy / Waybar-style top statusline */}
@@ -320,16 +663,33 @@ export function App() {
             <span className={`h-2 w-2 shrink-0 ${syncDotColor}`} />
             <span className="text-xs font-bold text-[#7aa2f7]">❯</span>
             <h1 className="truncate text-sm font-semibold tracking-tight text-[#c0caf5]">
-              {cfg.path || '_ToDo.md'}
+              {activeTab === 'rutinas'
+                ? '_Rutinas.md'
+                : activeTab === 'recurrentes'
+                  ? '_Recurrentes.md'
+                  : activeTab === 'log'
+                    ? '_Log.md'
+                    : cfg.path || '_ToDo.md'}
             </h1>
-            {pendingOps.length > 0 && (
+            {totalQueued > 0 && (
               <span className="border border-[#e0af68]/50 bg-[#e0af68]/10 px-1.5 py-0.5 text-[10px] text-[#e0af68]">
-                +{pendingOps.length}
+                +{totalQueued}
               </span>
             )}
           </div>
 
           <div className="flex items-center gap-0.5">
+            {activeTab === 'rutinas' && cache.routines.content.trim() && (
+              <button
+                type="button"
+                onClick={() => void handleManualResetRoutines()}
+                className="p-1.5 text-[#565f89] hover:text-[#7dcfff]"
+                title="Resetear rutinas ahora"
+                aria-label="Resetear rutinas"
+              >
+                <RotateCcw className="h-4 w-4" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setShowSearch((s) => !s)}
@@ -352,7 +712,7 @@ export function App() {
             </button>
             <button
               type="button"
-              onClick={() => void flushQueue()}
+              onClick={() => void flushAll()}
               disabled={syncState === 'syncing'}
               className="p-1.5 text-[#565f89] hover:text-[#c0caf5] disabled:opacity-40"
               aria-label="Sincronizar"
@@ -373,21 +733,23 @@ export function App() {
         </div>
 
         {/* Metrics + 2px terminal progress line */}
-        <div className="px-3.5 pb-2">
-          <div className="mb-1.5 flex items-center justify-between text-[11px] text-[#565f89]">
-            <span>
-              <span className="text-[#c0caf5]">{pendingCount}</span> open ·{' '}
-              <span className="text-[#9ece6a]">{doneCount}</span> done
-            </span>
-            <span>{progressPct}%</span>
+        {activeTab !== 'log' && (
+          <div className="px-3.5 pb-2">
+            <div className="mb-1.5 flex items-center justify-between text-[11px] text-[#565f89]">
+              <span>
+                <span className="text-[#c0caf5]">{openCount}</span> open ·{' '}
+                <span className="text-[#9ece6a]">{doneCount}</span> done
+              </span>
+              <span>{progressPct}%</span>
+            </div>
+            <div className="h-[2px] w-full bg-[#1f2335]">
+              <div
+                className="h-full bg-[#9ece6a] transition-all duration-300"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
           </div>
-          <div className="h-[2px] w-full bg-[#1f2335]">
-            <div
-              className="h-full bg-[#9ece6a] transition-all duration-300"
-              style={{ width: `${progressPct}%` }}
-            />
-          </div>
-        </div>
+        )}
 
         {/* Search prompt */}
         {showSearch && (
@@ -414,38 +776,30 @@ export function App() {
           </div>
         )}
 
-        {/* tmux / Neovim buffer-style section tabs */}
-        {sections.length > 1 && (
-          <div className="flex overflow-x-auto border-t border-[#1f2335] px-2 [scrollbar-width:none]">
+        {/* tmux-style buffer tabs */}
+        <div className="flex overflow-x-auto border-t border-[#1f2335] px-2 [scrollbar-width:none]">
+          {tabs.map((tab) => (
             <button
+              key={tab.id}
               type="button"
-              onClick={() => setActiveSection('__ALL__')}
+              onClick={() => setActiveTab(tab.id)}
               className={`shrink-0 border-b-2 px-3 py-2 text-[11px] font-medium tracking-wider uppercase transition ${
-                activeSection === '__ALL__'
+                activeTab === tab.id
                   ? 'border-[#7aa2f7] text-[#7aa2f7]'
                   : 'border-transparent text-[#565f89] hover:text-[#a9b1d6]'
               }`}
             >
-              all
+              {tab.label}
             </button>
-            {sections.map((sec) => (
-              <button
-                key={sec}
-                type="button"
-                onClick={() => setActiveSection(sec)}
-                className={`shrink-0 border-b-2 px-3 py-2 text-[11px] font-medium tracking-wider uppercase transition ${
-                  activeSection === sec
-                    ? 'border-[#7aa2f7] text-[#7aa2f7]'
-                    : 'border-transparent text-[#565f89] hover:text-[#a9b1d6]'
-                }`}
-              >
-                {sec}
-              </button>
-            ))}
+          ))}
+        </div>
+
+        {/* Toast / error / offline banner */}
+        {toast && (
+          <div className="border-t border-[#9ece6a]/30 bg-[#9ece6a]/10 px-3.5 py-1.5 text-[11px] text-[#9ece6a]">
+            {toast}
           </div>
         )}
-
-        {/* Error / offline banner */}
         {(syncState === 'error' || !isOnline || syncState === 'offline') && (
           <div
             className={`border-t px-3.5 py-1.5 text-[11px] ${
@@ -461,34 +815,62 @@ export function App() {
         )}
       </header>
 
-      {/* Main Terminal List */}
+      {/* Main Content */}
       <main className="flex-1 px-3 py-3 pb-28">
-        {groupedTasks.length === 0 ? (
-          <div className="mt-12 border border-dashed border-[#292e42] p-6 text-center text-xs text-[#565f89]">
-            {syncState === 'syncing' ? '↻ sincronizando con github...' : '— sin tareas —'}
+        {activeTab === 'log' ? (
+          <section className="border border-[#292e42] bg-[#131520]">
+            <div className="flex items-center justify-between border-b border-[#292e42] bg-[#161826] px-3 py-1.5">
+              <span className="text-[11px] font-semibold tracking-wider text-[#9ece6a] uppercase">
+                # historial (_Log.md)
+              </span>
+              <span className="text-[10px] text-[#565f89]">{logLines.length} entradas</span>
+            </div>
+            {logLines.length === 0 ? (
+              <div className="p-6 text-center text-xs text-[#565f89]">
+                — aún no hay registros en _Log.md —
+              </div>
+            ) : (
+              <ul className="divide-y divide-[#1f2335]">
+                {logLines.map((line, i) => {
+                  const clean = line.slice(2);
+                  const [datePart, ...rest] = clean.split(' | ');
+                  return (
+                    <li key={i} className="px-3 py-2 text-xs leading-relaxed">
+                      <span className="mr-2 font-semibold text-[#7aa2f7]">{datePart}</span>
+                      <span className="text-[#a9b1d6]">{rest.join(' · ')}</span>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+        ) : displayGroups.length === 0 ? (
+          <div className="mt-10 border border-dashed border-[#292e42] p-6 text-center text-xs text-[#565f89]">
+            {syncState === 'syncing'
+              ? '↻ sincronizando con github...'
+              : activeTab === 'rutinas'
+                ? '— _Rutinas.md vacío. Añade tus hábitos diarios abajo —'
+                : activeTab === 'recurrentes'
+                  ? '— _Recurrentes.md vacío. Ej: **Cortar pelo** 🔁 every month —'
+                  : '— sin tareas —'}
           </div>
         ) : (
           <div className="space-y-4">
-            {groupedTasks.map((group) => {
+            {displayGroups.map((group) => {
               const groupPending = group.items.filter((i) => !i.done).length;
               return (
-                <section
-                  key={group.section || '__root__'}
-                  className="border border-[#292e42] bg-[#131520]"
-                >
-                  {/* Section header bar */}
-                  {group.section && (
-                    <div className="flex items-center justify-between border-b border-[#292e42] bg-[#161826] px-3 py-1.5">
-                      <span className="text-[11px] font-semibold tracking-wider text-[#e0af68] uppercase">
-                        # {group.section}
-                      </span>
-                      <span className="text-[10px] text-[#565f89]">
-                        {groupPending}/{group.items.length}
-                      </span>
-                    </div>
-                  )}
+                <section key={group.id} className="border border-[#292e42] bg-[#131520]">
+                  <div className="flex items-center justify-between border-b border-[#292e42] bg-[#161826] px-3 py-1.5">
+                    <span
+                      className={`text-[11px] font-semibold tracking-wider uppercase ${group.badgeColor}`}
+                    >
+                      # {group.title}
+                    </span>
+                    <span className="text-[10px] text-[#565f89]">
+                      {groupPending}/{group.items.length}
+                    </span>
+                  </div>
 
-                  {/* Crisp divided task rows */}
                   <ul className="divide-y divide-[#1f2335]">
                     {group.items.map((task, idx) => {
                       const indentLevel = Math.min(
@@ -501,17 +883,17 @@ export function App() {
                         : 0;
                       const isLastChild = indentLevel > 0 && nextIndent < indentLevel;
 
-                      const isEditing = editingLine === task.lineIndex;
+                      const rowKey = `${group.docKey}:${task.lineIndex}`;
+                      const isEditing = editingKey === rowKey;
                       const display = parseTaskDisplay(task.text, task.done);
 
                       return (
                         <li
-                          key={`${task.lineIndex}-${task.text}`}
+                          key={`${rowKey}-${task.text}`}
                           className={`group flex items-start gap-2 px-3 py-2.5 transition-colors active:bg-[#1f2335] ${
                             task.done ? 'bg-[#0f111a]/40' : ''
                           }`}
                         >
-                          {/* Tree branch connector for subtasks */}
                           {indentLevel > 0 && (
                             <span
                               style={{ paddingLeft: `${(indentLevel - 1) * 14}px` }}
@@ -521,19 +903,21 @@ export function App() {
                             </span>
                           )}
 
-                          {/* Terminal monospace checkbox [ ] / [x] with generous tap target */}
                           <button
                             type="button"
-                            onClick={() => handleToggle(task)}
+                            onClick={() => handleToggle(group.docKey, task)}
                             aria-label={task.done ? 'Desmarcar tarea' : 'Completar tarea'}
                             className={`-ml-1 shrink-0 px-1 py-0.5 text-sm font-bold tracking-tight transition ${
-                              task.done ? 'text-[#9ece6a]' : 'text-[#7aa2f7]'
+                              group.docKey === 'recurring'
+                                ? 'text-[#bb9af7]'
+                                : task.done
+                                  ? 'text-[#9ece6a]'
+                                  : 'text-[#7aa2f7]'
                             }`}
                           >
-                            {task.done ? '[✓]' : '[ ]'}
+                            {group.docKey === 'recurring' ? '[↻]' : task.done ? '[✓]' : '[ ]'}
                           </button>
 
-                          {/* Task text or inline editor */}
                           {isEditing ? (
                             <div className="flex flex-1 flex-col gap-2 py-0.5">
                               <input
@@ -541,8 +925,8 @@ export function App() {
                                 value={editingText}
                                 onChange={(e) => setEditingText(e.target.value)}
                                 onKeyDown={(e) => {
-                                  if (e.key === 'Enter') commitEdit(task);
-                                  if (e.key === 'Escape') setEditingLine(null);
+                                  if (e.key === 'Enter') commitEdit(group.docKey, task);
+                                  if (e.key === 'Escape') setEditingKey(null);
                                 }}
                                 autoFocus
                                 className="w-full border border-[#7aa2f7] bg-[#0f111a] px-2 py-1.5 text-xs text-[#c0caf5] focus:outline-none"
@@ -550,7 +934,7 @@ export function App() {
                               <div className="flex items-center justify-between text-[11px]">
                                 <button
                                   type="button"
-                                  onClick={() => handleDelete(task)}
+                                  onClick={() => handleDelete(group.docKey, task)}
                                   className="flex items-center gap-1 border border-[#f7768e]/40 px-2 py-1 text-[#f7768e] active:bg-[#f7768e]/20"
                                 >
                                   <Trash2 className="h-3 w-3" />
@@ -559,14 +943,14 @@ export function App() {
                                 <div className="flex gap-1.5">
                                   <button
                                     type="button"
-                                    onClick={() => setEditingLine(null)}
+                                    onClick={() => setEditingKey(null)}
                                     className="border border-[#292e42] px-2 py-1 text-[#787c99]"
                                   >
                                     esc
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() => commitEdit(task)}
+                                    onClick={() => commitEdit(group.docKey, task)}
                                     className="border border-[#7aa2f7] bg-[#7aa2f7]/15 px-2.5 py-1 font-semibold text-[#7aa2f7]"
                                   >
                                     save
@@ -578,7 +962,7 @@ export function App() {
                             <>
                               <button
                                 type="button"
-                                onClick={() => handleToggle(task)}
+                                onClick={() => handleToggle(group.docKey, task)}
                                 className="min-w-0 flex-1 py-0.5 text-left"
                               >
                                 <div
@@ -604,7 +988,6 @@ export function App() {
                                   )}
                                 </div>
 
-                                {/* Clean terminal metadata badges */}
                                 {(display.dueDate ||
                                   display.recurrence ||
                                   display.doneDate ||
@@ -627,9 +1010,7 @@ export function App() {
                                       </span>
                                     )}
                                     {display.doneDate && (
-                                      <span className="text-[#565f89]">
-                                        ✓ {display.doneDate}
-                                      </span>
+                                      <span className="text-[#565f89]">✓ {display.doneDate}</span>
                                     )}
                                     {display.tags.map((tag) => (
                                       <span key={tag} className="text-[#7dcfff]">
@@ -642,7 +1023,7 @@ export function App() {
 
                               <button
                                 type="button"
-                                onClick={() => startEdit(task)}
+                                onClick={() => startEdit(group.docKey, task)}
                                 className="shrink-0 p-1 text-[#3b4261] hover:text-[#a9b1d6] active:text-[#7aa2f7]"
                                 aria-label="Editar tarea"
                               >
@@ -661,46 +1042,63 @@ export function App() {
         )}
       </main>
 
-      {/* Fixed Bottom Neovim-style Command Prompt */}
-      <form
-        onSubmit={handleAdd}
-        className="safe-bottom fixed inset-x-0 bottom-0 z-20 mx-auto max-w-xl border-t border-[#292e42] bg-[#0f111a]/95 px-3 pt-2 backdrop-blur-sm"
-      >
-        {sections.length > 0 && activeSection === '__ALL__' && (
-          <div className="mb-1.5 flex items-center gap-2 text-[10px] text-[#565f89]">
+      {/* Bottom Neovim-style Quick-Add Prompt (hidden on Log tab) */}
+      {activeTab !== 'log' && (
+        <form
+          onSubmit={handleAdd}
+          className="safe-bottom fixed inset-x-0 bottom-0 z-20 mx-auto max-w-xl border-t border-[#292e42] bg-[#0f111a]/95 px-3 pt-2 backdrop-blur-sm"
+        >
+          <div className="mb-1.5 flex flex-wrap items-center gap-2 text-[10px] text-[#565f89]">
             <span>target:</span>
             <select
-              value={newTaskSection}
-              onChange={(e) => setNewTaskSection(e.target.value)}
-              className="border border-[#292e42] bg-[#16161e] px-1.5 py-0.5 text-[11px] text-[#e0af68] focus:border-[#7aa2f7] focus:outline-none"
+              value={newTargetDoc}
+              onChange={(e) => setNewTargetDoc(e.target.value as EditableDocKey)}
+              className="border border-[#292e42] bg-[#16161e] px-1.5 py-0.5 text-[11px] text-[#7aa2f7] focus:border-[#7aa2f7] focus:outline-none"
             >
-              {sections.map((s) => (
-                <option key={s} value={s}>
-                  # {s}
-                </option>
-              ))}
+              <option value="todo">_ToDo.md</option>
+              <option value="routines">_Rutinas.md</option>
+              <option value="recurring">_Recurrentes.md</option>
             </select>
+            {targetSections.length > 0 && (
+              <select
+                value={newTargetSection}
+                onChange={(e) => setNewTargetSection(e.target.value)}
+                className="border border-[#292e42] bg-[#16161e] px-1.5 py-0.5 text-[11px] text-[#e0af68] focus:border-[#7aa2f7] focus:outline-none"
+              >
+                {targetSections.map((s) => (
+                  <option key={s} value={s}>
+                    # {s}
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
-        )}
-        <div className="flex items-center border border-[#292e42] bg-[#16161e] focus-within:border-[#7aa2f7]">
-          <span className="pl-3 text-xs font-bold text-[#7aa2f7]">❯</span>
-          <input
-            type="text"
-            value={newTaskText}
-            onChange={(e) => setNewTaskText(e.target.value)}
-            placeholder="nueva tarea..."
-            className="flex-1 bg-transparent px-2.5 py-2.5 text-xs text-[#c0caf5] placeholder-[#414868] focus:outline-none"
-          />
-          <button
-            type="submit"
-            disabled={!newTaskText.trim()}
-            className="flex h-9 items-center gap-1 border-l border-[#292e42] px-3 text-xs font-semibold text-[#7aa2f7] transition active:bg-[#7aa2f7] active:text-[#0f111a] disabled:text-[#3b4261]"
-            aria-label="Añadir tarea"
-          >
-            <CornerDownLeft className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      </form>
+          <div className="flex items-center border border-[#292e42] bg-[#16161e] focus-within:border-[#7aa2f7]">
+            <span className="pl-3 text-xs font-bold text-[#7aa2f7]">❯</span>
+            <input
+              type="text"
+              value={newTaskText}
+              onChange={(e) => setNewTaskText(e.target.value)}
+              placeholder={
+                newTargetDoc === 'routines'
+                  ? 'nuevo hábito diario...'
+                  : newTargetDoc === 'recurring'
+                    ? 'ej: **Cortar pelo** 🔁 every month'
+                    : 'nueva tarea...'
+              }
+              className="flex-1 bg-transparent px-2.5 py-2.5 text-xs text-[#c0caf5] placeholder-[#414868] focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={!newTaskText.trim()}
+              className="flex h-9 items-center gap-1 border-l border-[#292e42] px-3 text-xs font-semibold text-[#7aa2f7] transition active:bg-[#7aa2f7] active:text-[#0f111a] disabled:text-[#3b4261]"
+              aria-label="Añadir tarea"
+            >
+              <CornerDownLeft className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </form>
+      )}
 
       {showSettings && (
         <SettingsModal
