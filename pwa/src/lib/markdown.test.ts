@@ -45,4 +45,25 @@ describe('MarkdownDocument lossless parser & conflict-free merge', () => {
       '## Hoy\n- [x] Tarea A\n- [x] Tarea B\n- [ ] Tarea C\n\n## Compras\n- [ ] Leche\n- [ ] Pan\n'
     );
   });
+
+  it('supports adding subtasks under a parent and indent/outdent ops', () => {
+    const src = '## Hoy\n- [ ] Suples\n  - [ ] Mañana\n- [ ] Otra\n';
+    const doc = MarkdownDocument.parse(src);
+    const tasks = doc.tasks();
+
+    doc.applyOps([
+      {
+        kind: 'add',
+        target: { section: 'Hoy', text: '', occurrence: 0 },
+        after: taskToRef(tasks[0]),
+        newText: 'Noche',
+      },
+      { kind: 'indent', target: taskToRef(tasks[2]) },
+      { kind: 'outdent', target: taskToRef(tasks[1]) },
+    ]);
+
+    expect(doc.serialize()).toBe(
+      '## Hoy\n- [ ] Suples\n- [ ] Mañana\n  - [ ] Noche\n  - [ ] Otra\n'
+    );
+  });
 });

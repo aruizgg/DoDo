@@ -92,6 +92,12 @@ export function App() {
 
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [editingText, setEditingText] = useState<string>('');
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [subtaskParent, setSubtaskParent] = useState<{
+    docKey: EditableDocKey;
+    parent: TaskItem;
+  } | null>(null);
+  const addInputRef = useRef<HTMLInputElement | null>(null);
 
   const syncInFlightRef = useRef<boolean>(false);
   const bgPollingRef = useRef<boolean>(false);
@@ -457,6 +463,21 @@ export function App() {
     const raw = newTaskText.trim();
     if (!raw) return;
 
+    if (subtaskParent) {
+      enqueueOp(subtaskParent.docKey, {
+        kind: 'add',
+        target: { section: subtaskParent.parent.section, text: '', occurrence: 0 },
+        after: taskToRef(subtaskParent.parent),
+        newText: raw,
+        done: false,
+      });
+      // Ensure parent is expanded so the new subtask is immediately visible
+      const ck = `${subtaskParent.docKey}:${subtaskParent.parent.section}:${subtaskParent.parent.text}:${subtaskParent.parent.occurrence}`;
+      setCollapsed((prev) => (prev[ck] ? { ...prev, [ck]: false } : prev));
+      setNewTaskText('');
+      return;
+    }
+
     let finalText = raw;
     if (newTargetDoc === 'recurring' && !extractRecurrenceRule(raw)) {
       const rule = draftToCompactRule(recurDraft);
@@ -471,6 +492,20 @@ export function App() {
       done: false,
     });
     setNewTaskText('');
+  };
+
+  const handleIndent = (docKey: EditableDocKey, task: TaskItem) => {
+    setEditingKey(null);
+    enqueueOp(docKey, { kind: 'indent', target: taskToRef(task) });
+  };
+
+  const handleOutdent = (docKey: EditableDocKey, task: TaskItem) => {
+    setEditingKey(null);
+    enqueueOp(docKey, { kind: 'outdent', target: taskToRef(task) });
+  };
+
+  const toggleCollapse = (collapseKey: string) => {
+    setCollapsed((prev) => ({ ...prev, [collapseKey]: !prev[collapseKey] }));
   };
 
   const handleManualResetRoutines = async () => {
@@ -887,168 +922,237 @@ export function App() {
                   </div>
 
                   <ul className="divide-y divide-[#1f2335]">
-                    {group.items.map((task, idx) => {
-                      const indentLevel = Math.min(
-                        3,
-                        Math.floor(task.indent.replace(/\t/g, '  ').length / 2)
-                      );
-                      const nextTask = group.items[idx + 1];
-                      const nextIndent = nextTask
-                        ? Math.min(3, Math.floor(nextTask.indent.replace(/\t/g, '  ').length / 2))
-                        : 0;
-                      const isLastChild = indentLevel > 0 && nextIndent < indentLevel;
+                    {(() => {
+                      const indentOf = (t: TaskItem) =>
+                        Math.min(3, Math.floor(t.indent.replace(/\t/g, '  ').length / 2));
 
-                      const rowKey = `${group.docKey}:${task.lineIndex}`;
-                      const isEditing = editingKey === rowKey;
-                      const display = parseTaskDisplay(task.text, task.done);
+                      let hiddenAboveIndent: number | null = null;
+                      return group.items.map((task, idx) => {
+                        const indentLevel = indentOf(task);
 
-                      return (
-                        <li
-                          key={`${rowKey}-${task.text}`}
-                          className={`group flex items-start gap-2 px-3 py-2.5 transition-colors active:bg-[#1f2335] ${
-                            task.done ? 'bg-[#0f111a]/40' : ''
-                          }`}
-                        >
-                          {indentLevel > 0 && (
-                            <span
-                              style={{ paddingLeft: `${(indentLevel - 1) * 14}px` }}
-                              className="mt-0.5 select-none text-xs text-[#3b4261]"
-                            >
-                              {isLastChild ? '└─' : '├─'}
-                            </span>
-                          )}
+                        if (hiddenAboveIndent !== null) {
+                          if (indentLevel > hiddenAboveIndent) {
+                            return null;
+                          }
+                          hiddenAboveIndent = null;
+                        }
 
-                          <button
-                            type="button"
-                            onClick={() => handleToggle(group.docKey, task)}
-                            aria-label={task.done ? 'Desmarcar tarea' : 'Completar tarea'}
-                            className={`-ml-1 shrink-0 px-1 py-0.5 text-sm font-bold tracking-tight transition ${
-                              group.docKey === 'recurring'
-                                ? 'text-[#bb9af7]'
-                                : task.done
-                                  ? 'text-[#9ece6a]'
-                                  : 'text-[#7aa2f7]'
+                        // Count direct & nested subtasks underneath this task
+                        let childTotal = 0;
+                        let childDone = 0;
+                        for (let j = idx + 1; j < group.items.length; j++) {
+                          if (indentOf(group.items[j]) <= indentLevel) break;
+                          childTotal++;
+                          if (group.items[j].done) childDone++;
+                        }
+
+                        const collapseKey = `${group.docKey}:${task.section}:${task.text}:${task.occurrence}`;
+                        const isCollapsed = childTotal > 0 && Boolean(collapsed[collapseKey]);
+                        if (isCollapsed) {
+                          hiddenAboveIndent = indentLevel;
+                        }
+
+                        const nextTask = group.items[idx + 1];
+                        const nextIndent = nextTask ? indentOf(nextTask) : 0;
+                        const isLastChild = indentLevel > 0 && nextIndent < indentLevel;
+
+                        const rowKey = `${group.docKey}:${task.lineIndex}`;
+                        const isEditing = editingKey === rowKey;
+                        const display = parseTaskDisplay(task.text, task.done);
+
+                        return (
+                          <li
+                            key={`${rowKey}-${task.text}`}
+                            className={`group flex items-start gap-2 px-3 py-2.5 transition-colors active:bg-[#1f2335] ${
+                              task.done ? 'bg-[#0f111a]/40' : ''
                             }`}
                           >
-                            {group.docKey === 'recurring' ? '[↻]' : task.done ? '[✓]' : '[ ]'}
-                          </button>
-
-                          {isEditing ? (
-                            <div className="flex flex-1 flex-col gap-2 py-0.5">
-                              <input
-                                type="text"
-                                value={editingText}
-                                onChange={(e) => setEditingText(e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter') commitEdit(group.docKey, task);
-                                  if (e.key === 'Escape') setEditingKey(null);
-                                }}
-                                autoFocus
-                                className="w-full border border-[#7aa2f7] bg-[#0f111a] px-2 py-1.5 text-xs text-[#c0caf5] focus:outline-none"
-                              />
-                              <div className="flex items-center justify-between text-[11px]">
-                                <button
-                                  type="button"
-                                  onClick={() => handleDelete(group.docKey, task)}
-                                  className="flex items-center gap-1 border border-[#f7768e]/40 px-2 py-1 text-[#f7768e] active:bg-[#f7768e]/20"
-                                >
-                                  <Trash2 className="h-3 w-3" />
-                                  del
-                                </button>
-                                <div className="flex gap-1.5">
-                                  <button
-                                    type="button"
-                                    onClick={() => setEditingKey(null)}
-                                    className="border border-[#292e42] px-2 py-1 text-[#787c99]"
-                                  >
-                                    esc
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => commitEdit(group.docKey, task)}
-                                    className="border border-[#7aa2f7] bg-[#7aa2f7]/15 px-2.5 py-1 font-semibold text-[#7aa2f7]"
-                                  >
-                                    save
-                                  </button>
-                                </div>
-                              </div>
-                            </div>
-                          ) : (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => handleToggle(group.docKey, task)}
-                                className="min-w-0 flex-1 py-0.5 text-left"
+                            {indentLevel > 0 && (
+                              <span
+                                style={{ paddingLeft: `${(indentLevel - 1) * 14}px` }}
+                                className="mt-0.5 select-none text-xs text-[#3b4261]"
                               >
-                                <div
-                                  className={`text-[13px] leading-snug break-words ${
-                                    task.done ? 'text-[#565f89] line-through' : 'text-[#c0caf5]'
-                                  }`}
-                                >
-                                  {display.segments.map((seg, i) =>
-                                    seg.bold ? (
-                                      <strong
-                                        key={i}
-                                        className={
-                                          task.done
-                                            ? 'font-semibold text-[#565f89]'
-                                            : 'font-bold text-[#e2e8f0]'
-                                        }
-                                      >
-                                        {seg.text}
-                                      </strong>
-                                    ) : (
-                                      <span key={i}>{seg.text}</span>
-                                    )
+                                {isLastChild ? '└─' : '├─'}
+                              </span>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => handleToggle(group.docKey, task)}
+                              aria-label={task.done ? 'Desmarcar tarea' : 'Completar tarea'}
+                              className={`-ml-1 shrink-0 px-1 py-0.5 text-sm font-bold tracking-tight transition ${
+                                group.docKey === 'recurring'
+                                  ? 'text-[#bb9af7]'
+                                  : task.done
+                                    ? 'text-[#9ece6a]'
+                                    : 'text-[#7aa2f7]'
+                              }`}
+                            >
+                              {group.docKey === 'recurring' ? '[↻]' : task.done ? '[✓]' : '[ ]'}
+                            </button>
+
+                            {isEditing ? (
+                              <div className="flex flex-1 flex-col gap-2 py-0.5">
+                                <input
+                                  type="text"
+                                  value={editingText}
+                                  onChange={(e) => setEditingText(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') commitEdit(group.docKey, task);
+                                    if (e.key === 'Escape') setEditingKey(null);
+                                  }}
+                                  autoFocus
+                                  className="w-full border border-[#7aa2f7] bg-[#0f111a] px-2 py-1.5 text-xs text-[#c0caf5] focus:outline-none"
+                                />
+                                {/* Subtask & indent controls */}
+                                <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingKey(null);
+                                      setSubtaskParent({ docKey: group.docKey, parent: task });
+                                      window.setTimeout(() => addInputRef.current?.focus(), 40);
+                                    }}
+                                    className="border border-[#7dcfff]/40 bg-[#7dcfff]/10 px-2 py-1 text-[#7dcfff]"
+                                  >
+                                    + subtarea
+                                  </button>
+                                  {indentLevel < 3 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleIndent(group.docKey, task)}
+                                      className="border border-[#292e42] bg-[#16161e] px-2 py-1 text-[#a9b1d6]"
+                                    >
+                                      ⇥ hacer subtarea
+                                    </button>
+                                  )}
+                                  {indentLevel > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOutdent(group.docKey, task)}
+                                      className="border border-[#292e42] bg-[#16161e] px-2 py-1 text-[#a9b1d6]"
+                                    >
+                                      ⇤ subir nivel
+                                    </button>
                                   )}
                                 </div>
-
-                                {(display.dueDate ||
-                                  display.recurrence ||
-                                  display.doneDate ||
-                                  display.tags.length > 0) && (
-                                  <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
-                                    {display.dueDate && (
-                                      <span
-                                        className={`border px-1.5 py-0.5 ${
-                                          display.isOverdue
-                                            ? 'border-[#f7768e]/50 bg-[#f7768e]/10 text-[#f7768e]'
-                                            : 'border-[#7aa2f7]/40 bg-[#7aa2f7]/10 text-[#7aa2f7]'
-                                        }`}
-                                      >
-                                        due:{display.dueDate}
-                                      </span>
-                                    )}
-                                    {display.recurrence && (
-                                      <span className="border border-[#bb9af7]/40 bg-[#bb9af7]/10 px-1.5 py-0.5 text-[#bb9af7]">
-                                        ↻ {display.recurrence}
-                                      </span>
-                                    )}
-                                    {display.doneDate && (
-                                      <span className="text-[#565f89]">✓ {display.doneDate}</span>
-                                    )}
-                                    {display.tags.map((tag) => (
-                                      <span key={tag} className="text-[#7dcfff]">
-                                        {tag}
-                                      </span>
-                                    ))}
+                                <div className="flex items-center justify-between text-[11px]">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDelete(group.docKey, task)}
+                                    className="flex items-center gap-1 border border-[#f7768e]/40 px-2 py-1 text-[#f7768e] active:bg-[#f7768e]/20"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                    del
+                                  </button>
+                                  <div className="flex gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingKey(null)}
+                                      className="border border-[#292e42] px-2 py-1 text-[#787c99]"
+                                    >
+                                      esc
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => commitEdit(group.docKey, task)}
+                                      className="border border-[#7aa2f7] bg-[#7aa2f7]/15 px-2.5 py-1 font-semibold text-[#7aa2f7]"
+                                    >
+                                      save
+                                    </button>
                                   </div>
-                                )}
-                              </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggle(group.docKey, task)}
+                                  className="min-w-0 flex-1 py-0.5 text-left"
+                                >
+                                  <div
+                                    className={`text-[13px] leading-snug break-words ${
+                                      task.done ? 'text-[#565f89] line-through' : 'text-[#c0caf5]'
+                                    }`}
+                                  >
+                                    {display.segments.map((seg, i) =>
+                                      seg.bold ? (
+                                        <strong
+                                          key={i}
+                                          className={
+                                            task.done
+                                              ? 'font-semibold text-[#565f89]'
+                                              : 'font-bold text-[#e2e8f0]'
+                                          }
+                                        >
+                                          {seg.text}
+                                        </strong>
+                                      ) : (
+                                        <span key={i}>{seg.text}</span>
+                                      )
+                                    )}
+                                  </div>
 
-                              <button
-                                type="button"
-                                onClick={() => startEdit(group.docKey, task)}
-                                className="shrink-0 p-1 text-[#3b4261] hover:text-[#a9b1d6] active:text-[#7aa2f7]"
-                                aria-label="Editar tarea"
-                              >
-                                <Pencil className="h-3.5 w-3.5" />
-                              </button>
-                            </>
-                          )}
-                        </li>
-                      );
-                    })}
+                                  {(display.dueDate ||
+                                    display.recurrence ||
+                                    display.doneDate ||
+                                    display.tags.length > 0) && (
+                                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
+                                      {display.dueDate && (
+                                        <span
+                                          className={`border px-1.5 py-0.5 ${
+                                            display.isOverdue
+                                              ? 'border-[#f7768e]/50 bg-[#f7768e]/10 text-[#f7768e]'
+                                              : 'border-[#7aa2f7]/40 bg-[#7aa2f7]/10 text-[#7aa2f7]'
+                                          }`}
+                                        >
+                                          due:{display.dueDate}
+                                        </span>
+                                      )}
+                                      {display.recurrence && (
+                                        <span className="border border-[#bb9af7]/40 bg-[#bb9af7]/10 px-1.5 py-0.5 text-[#bb9af7]">
+                                          ↻ {display.recurrence}
+                                        </span>
+                                      )}
+                                      {display.doneDate && (
+                                        <span className="text-[#565f89]">✓ {display.doneDate}</span>
+                                      )}
+                                      {display.tags.map((tag) => (
+                                        <span key={tag} className="text-[#7dcfff]">
+                                          {tag}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                </button>
+
+                                {childTotal > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleCollapse(collapseKey)}
+                                    className="shrink-0 border border-[#292e42] bg-[#16161e] px-1.5 py-0.5 text-[10px] text-[#7dcfff] active:border-[#7dcfff]"
+                                    aria-label={
+                                      isCollapsed ? 'Desplegar subtareas' : 'Ocultar subtareas'
+                                    }
+                                  >
+                                    {isCollapsed ? '▸' : '▾'} {childDone}/{childTotal}
+                                  </button>
+                                )}
+
+                                <button
+                                  type="button"
+                                  onClick={() => startEdit(group.docKey, task)}
+                                  className="shrink-0 p-1 text-[#3b4261] hover:text-[#a9b1d6] active:text-[#7aa2f7]"
+                                  aria-label="Editar tarea"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                </button>
+                              </>
+                            )}
+                          </li>
+                        );
+                      });
+                    })()}
                   </ul>
                 </section>
               );
@@ -1063,46 +1167,72 @@ export function App() {
           onSubmit={handleAdd}
           className="safe-bottom fixed inset-x-0 bottom-0 z-20 mx-auto max-w-xl border-t border-[#292e42] bg-[#0f111a]/95 px-3 pt-2 backdrop-blur-sm"
         >
-          {newTargetDoc === 'recurring' && (
-            <RecurrencePicker value={recurDraft} onChange={setRecurDraft} />
-          )}
-          <div className="mb-1.5 flex flex-wrap items-center gap-2 text-[10px] text-[#565f89]">
-            <span>target:</span>
-            <select
-              value={newTargetDoc}
-              onChange={(e) => setNewTargetDoc(e.target.value as EditableDocKey)}
-              className="border border-[#292e42] bg-[#16161e] px-1.5 py-0.5 text-[11px] text-[#7aa2f7] focus:border-[#7aa2f7] focus:outline-none"
-            >
-              <option value="todo">_ToDo.md</option>
-              <option value="routines">_Rutinas.md</option>
-              <option value="recurring">_Recurrentes.md</option>
-            </select>
-            {targetSections.length > 0 && (
-              <select
-                value={newTargetSection}
-                onChange={(e) => setNewTargetSection(e.target.value)}
-                className="border border-[#292e42] bg-[#16161e] px-1.5 py-0.5 text-[11px] text-[#e0af68] focus:border-[#7aa2f7] focus:outline-none"
+          {subtaskParent ? (
+            <div className="mb-1.5 flex items-center justify-between border border-[#7dcfff]/40 bg-[#7dcfff]/10 px-2 py-1 text-[11px] text-[#7dcfff]">
+              <span className="truncate">
+                └─ subtarea de:{' '}
+                <strong>
+                  {parseTaskDisplay(subtaskParent.parent.text, false)
+                    .segments.map((s) => s.text)
+                    .join('')}
+                </strong>
+              </span>
+              <button
+                type="button"
+                onClick={() => setSubtaskParent(null)}
+                className="ml-2 shrink-0 text-[#7dcfff] hover:text-white"
+                aria-label="Cancelar subtarea"
               >
-                {targetSections.map((s) => (
-                  <option key={s} value={s}>
-                    # {s}
-                  </option>
-                ))}
-              </select>
-            )}
-          </div>
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          ) : (
+            <>
+              {newTargetDoc === 'recurring' && (
+                <RecurrencePicker value={recurDraft} onChange={setRecurDraft} />
+              )}
+              <div className="mb-1.5 flex flex-wrap items-center gap-2 text-[10px] text-[#565f89]">
+                <span>target:</span>
+                <select
+                  value={newTargetDoc}
+                  onChange={(e) => setNewTargetDoc(e.target.value as EditableDocKey)}
+                  className="border border-[#292e42] bg-[#16161e] px-1.5 py-0.5 text-[11px] text-[#7aa2f7] focus:border-[#7aa2f7] focus:outline-none"
+                >
+                  <option value="todo">_ToDo.md</option>
+                  <option value="routines">_Rutinas.md</option>
+                  <option value="recurring">_Recurrentes.md</option>
+                </select>
+                {targetSections.length > 0 && (
+                  <select
+                    value={newTargetSection}
+                    onChange={(e) => setNewTargetSection(e.target.value)}
+                    className="border border-[#292e42] bg-[#16161e] px-1.5 py-0.5 text-[11px] text-[#e0af68] focus:border-[#7aa2f7] focus:outline-none"
+                  >
+                    {targetSections.map((s) => (
+                      <option key={s} value={s}>
+                        # {s}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+            </>
+          )}
           <div className="flex items-center border border-[#292e42] bg-[#16161e] focus-within:border-[#7aa2f7]">
             <span className="pl-3 text-xs font-bold text-[#7aa2f7]">❯</span>
             <input
+              ref={addInputRef}
               type="text"
               value={newTaskText}
               onChange={(e) => setNewTaskText(e.target.value)}
               placeholder={
-                newTargetDoc === 'routines'
-                  ? 'nuevo hábito diario...'
-                  : newTargetDoc === 'recurring'
-                    ? 'nombre de la tarea recurrente...'
-                    : 'nueva tarea...'
+                subtaskParent
+                  ? 'añadir subtarea...'
+                  : newTargetDoc === 'routines'
+                    ? 'nuevo hábito diario...'
+                    : newTargetDoc === 'recurring'
+                      ? 'nombre de la tarea recurrente...'
+                      : 'nueva tarea...'
               }
               className="flex-1 bg-transparent px-2.5 py-2.5 text-xs text-[#c0caf5] placeholder-[#414868] focus:outline-none"
             />

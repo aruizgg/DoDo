@@ -84,3 +84,21 @@ func TestEditAndDeleteOps(t *testing.T) {
 		t.Fatalf("edit/delete mismatch:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
+
+func TestSubtaskAddIndentOutdent(t *testing.T) {
+	src := "## Hoy\n- [ ] Suples\n  - [ ] Mañana\n- [ ] Otra\n"
+	doc := Parse(src)
+	tasks := doc.Tasks()
+	parentRef := tasks[0].Ref()
+
+	doc.ApplyOps([]Op{
+		{Kind: OpAdd, Target: TaskRef{Section: "Hoy"}, After: &parentRef, NewText: "Noche"},
+		{Kind: OpIndent, Target: tasks[2].Ref()},
+		{Kind: OpOutdent, Target: tasks[1].Ref()},
+	})
+
+	want := "## Hoy\n- [ ] Suples\n- [ ] Mañana\n  - [ ] Noche\n  - [ ] Otra\n"
+	if got := doc.Serialize(); got != want {
+		t.Fatalf("subtask ops mismatch:\n--- got ---\n%s\n--- want ---\n%s", got, want)
+	}
+}

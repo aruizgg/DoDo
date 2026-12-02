@@ -41,20 +41,23 @@ type TaskRef struct {
 type OpKind string
 
 const (
-	OpToggle OpKind = "toggle"
-	OpEdit   OpKind = "edit"
-	OpDelete OpKind = "delete"
-	OpAdd    OpKind = "add"
+	OpToggle  OpKind = "toggle"
+	OpEdit    OpKind = "edit"
+	OpDelete  OpKind = "delete"
+	OpAdd     OpKind = "add"
+	OpIndent  OpKind = "indent"
+	OpOutdent OpKind = "outdent"
 )
 
 // Op represents an intent-based mutation that can be replayed cleanly on top of
 // a newer version of the file when a remote conflict (HTTP 409) occurs.
 type Op struct {
-	Kind    OpKind  `json:"kind"`
-	Target  TaskRef `json:"target"`
-	Done    bool    `json:"done,omitempty"`
-	NewText string  `json:"newText,omitempty"`
-	Indent  string  `json:"indent,omitempty"`
+	Kind    OpKind   `json:"kind"`
+	Target  TaskRef  `json:"target"`
+	After   *TaskRef `json:"after,omitempty"`
+	Done    bool     `json:"done,omitempty"`
+	NewText string   `json:"newText,omitempty"`
+	Indent  string   `json:"indent,omitempty"`
 }
 
 // Document is a lossless representation of a Markdown file.
@@ -277,6 +280,23 @@ func formatTaskLine(l Line) string {
 	return l.Indent + bullet + " [" + check + "] " + l.Text
 }
 
+func (d *Document) findInsertIndexAfter(parentIdx int) int {
+	parentIndent := len(strings.ReplaceAll(d.Lines[parentIdx].Indent, "\t", "  "))
+	insertAt := parentIdx + 1
+	for insertAt < len(d.Lines) {
+		l := d.Lines[insertAt]
+		if l.Kind != LineTask {
+			break
+		}
+		ind := len(strings.ReplaceAll(l.Indent, "\t", "  "))
+		if ind <= parentIndent {
+			break
+		}
+		insertAt++
+	}
+	return insertAt
+}
+
 // ApplyOps replays a list of atomic operations on the document.
 func (d *Document) ApplyOps(ops []Op) {
 	for _, op := range ops {
@@ -303,6 +323,31 @@ func (d *Document) ApplyOps(ops []Op) {
 				d.reindex()
 			}
 
+		case OpIndent:
+			idx := d.findTaskIndex(op.Target)
+			if idx >= 0 {
+				cur := d.Lines[idx].Indent
+				if len(strings.ReplaceAll(cur, "\t", "  ")) < 6 {
+					d.Lines[idx].Indent = cur + "  "
+					d.Lines[idx].Raw = formatTaskLine(d.Lines[idx])
+				}
+			}
+
+		case OpOutdent:
+			idx := d.findTaskIndex(op.Target)
+			if idx >= 0 {
+				cur := d.Lines[idx].Indent
+				switch {
+				case strings.HasPrefix(cur, "\t"):
+					d.Lines[idx].Indent = cur[1:]
+				case strings.HasPrefix(cur, "  "):
+					d.Lines[idx].Indent = cur[2:]
+				case strings.HasPrefix(cur, " "):
+					d.Lines[idx].Indent = cur[1:]
+				}
+				d.Lines[idx].Raw = formatTaskLine(d.Lines[idx])
+			}
+
 		case OpDelete:
 			idx := d.findTaskIndex(op.Target)
 			if idx >= 0 {
@@ -311,9 +356,19 @@ func (d *Document) ApplyOps(ops []Op) {
 			}
 
 		case OpAdd:
+			indent := op.Indent
+			insertAt := d.findInsertIndex(op.Target.Section)
+			if op.After != nil {
+				if parentIdx := d.findTaskIndex(*op.After); parentIdx >= 0 {
+					insertAt = d.findInsertIndexAfter(parentIdx)
+					if indent == "" {
+						indent = d.Lines[parentIdx].Indent + "  "
+					}
+				}
+			}
 			newLine := Line{
 				Kind:      LineTask,
-				Indent:    op.Indent,
+				Indent:    indent,
 				Bullet:    "-",
 				Done:      op.Done,
 				CheckChar: " ",
@@ -324,7 +379,6 @@ func (d *Document) ApplyOps(ops []Op) {
 			}
 			newLine.Raw = formatTaskLine(newLine)
 
-			insertAt := d.findInsertIndex(op.Target.Section)
 			d.Lines = append(d.Lines, Line{})
 			copy(d.Lines[insertAt+1:], d.Lines[insertAt:])
 			d.Lines[insertAt] = newLine

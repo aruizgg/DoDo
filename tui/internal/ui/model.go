@@ -122,10 +122,14 @@ type docState struct {
 }
 
 type visibleRow struct {
-	key        docKey
-	groupTitle string
-	groupColor lipgloss.Color
-	item       markdown.TaskItem
+	key         docKey
+	groupTitle  string
+	groupColor  lipgloss.Color
+	item        markdown.TaskItem
+	childTotal  int
+	childDone   int
+	isCollapsed bool
+	collapseKey string
 }
 
 type fetchedAllMsg struct {
@@ -168,10 +172,12 @@ type Model struct {
 	cursor    int
 	hideDone  bool
 	filterStr string
+	collapsed map[string]bool
 
 	input      textinput.Model
 	addDocKey  docKey
 	addSection string
+	addAfter   *markdown.TaskRef
 	editDocKey docKey
 	editTarget markdown.TaskRef
 	recWiz     recWizard
@@ -257,10 +263,11 @@ func NewModel(cfg config.Config) Model {
 	ti.Width = 64
 
 	m := Model{
-		cfg:   cfg,
-		tab:   tabHoy,
-		docs:  initDocs(cfg),
-		input: ti,
+		cfg:       cfg,
+		tab:       tabHoy,
+		docs:      initDocs(cfg),
+		collapsed: make(map[string]bool),
+		input:     ti,
 	}
 	m.initSetupInputs(cfg)
 
@@ -447,15 +454,64 @@ func (m Model) visibleRows() []visibleRow {
 	}
 
 	appendTasks := func(k docKey, items []markdown.TaskItem, col lipgloss.Color, fallback string) {
-		for _, t := range items {
-			if !matches(t) {
-				continue
+		indentOf := func(t markdown.TaskItem) int {
+			lvl := len(strings.ReplaceAll(t.Indent, "\t", "  ")) / 2
+			if lvl > 3 {
+				lvl = 3
 			}
+			return lvl
+		}
+
+		// Filter first while keeping order
+		filtered := make([]markdown.TaskItem, 0, len(items))
+		for _, t := range items {
+			if matches(t) {
+				filtered = append(filtered, t)
+			}
+		}
+
+		hiddenAbove := -1
+		for idx, t := range filtered {
+			lvl := indentOf(t)
+			if hiddenAbove >= 0 {
+				if lvl > hiddenAbove {
+					continue
+				}
+				hiddenAbove = -1
+			}
+
+			childTotal := 0
+			childDone := 0
+			for j := idx + 1; j < len(filtered); j++ {
+				if indentOf(filtered[j]) <= lvl {
+					break
+				}
+				childTotal++
+				if filtered[j].Done {
+					childDone++
+				}
+			}
+
+			ck := fmt.Sprintf("%s:%s:%s:%d", k, t.Section, t.Text, t.Occurrence)
+			isCol := childTotal > 0 && m.collapsed[ck]
+			if isCol {
+				hiddenAbove = lvl
+			}
+
 			sec := t.Section
 			if sec == "" {
 				sec = fallback
 			}
-			rows = append(rows, visibleRow{key: k, groupTitle: sec, groupColor: col, item: t})
+			rows = append(rows, visibleRow{
+				key:         k,
+				groupTitle:  sec,
+				groupColor:  col,
+				item:        t,
+				childTotal:  childTotal,
+				childDone:   childDone,
+				isCollapsed: isCol,
+				collapseKey: ck,
+			})
 		}
 	}
 
@@ -772,6 +828,7 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.tab == tabLog {
 			return m, nil
 		}
+		m.addAfter = nil
 		switch m.tab {
 		case tabRutinas:
 			m.addDocKey = docRoutines
@@ -801,6 +858,44 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.input.Focus()
 		m.mode = modeAdd
 		return m, textinput.Blink
+	case "s":
+		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
+			row := vis[m.cursor]
+			ref := row.item.Ref()
+			m.addDocKey = row.key
+			m.addSection = row.item.Section
+			m.addAfter = &ref
+			m.collapsed[row.collapseKey] = false
+			m.input.SetValue("")
+			m.input.Placeholder = "Nueva subtarea..."
+			m.input.Focus()
+			m.mode = modeAdd
+			return m, textinput.Blink
+		}
+	case "z", "o":
+		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
+			row := vis[m.cursor]
+			if row.childTotal > 0 {
+				m.collapsed[row.collapseKey] = !m.collapsed[row.collapseKey]
+				m.clampCursor()
+			}
+		}
+	case ">", "]":
+		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
+			row := vis[m.cursor]
+			return m, m.queueOp(row.key, markdown.Op{
+				Kind:   markdown.OpIndent,
+				Target: row.item.Ref(),
+			}, "", "")
+		}
+	case "<", "[":
+		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
+			row := vis[m.cursor]
+			return m, m.queueOp(row.key, markdown.Op{
+				Kind:   markdown.OpOutdent,
+				Target: row.item.Ref(),
+			}, "", "")
+		}
 	case "e":
 		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
 			row := vis[m.cursor]
@@ -1035,10 +1130,13 @@ func (m Model) updateInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 		switch prevMode {
 		case modeAdd:
+			after := m.addAfter
+			m.addAfter = nil
 			if val != "" {
 				return m, m.queueOp(m.addDocKey, markdown.Op{
 					Kind:    markdown.OpAdd,
 					Target:  markdown.TaskRef{Section: m.addSection},
+					After:   after,
 					NewText: val,
 				}, "", "")
 			}
@@ -1240,12 +1338,28 @@ func (m Model) View() string {
 				box = checkOpenStyle.Render("[ ]")
 			}
 
+			foldBadge := ""
+			if r.childTotal > 0 {
+				arrow := "▾"
+				if r.isCollapsed {
+					arrow = "▸"
+				}
+				foldBadge = " " + lipgloss.NewStyle().Foreground(colorCyan).Render(fmt.Sprintf("[%s %d/%d]", arrow, r.childDone, r.childTotal))
+			}
+
 			content := formatTaskDisplay(r.item.Text, r.item.Done, today)
 			if i == m.cursor {
 				raw := fmt.Sprintf("▶ %s%s %s", strings.Repeat(" ", indentSpaces), box, markdown.CleanTaskTitle(r.item.Text))
+				if r.childTotal > 0 {
+					arrow := "▾"
+					if r.isCollapsed {
+						arrow = "▸"
+					}
+					raw += fmt.Sprintf(" [%s %d/%d]", arrow, r.childDone, r.childTotal)
+				}
 				b.WriteString(selectedStyle.Render(raw) + "\n")
 			} else {
-				b.WriteString(fmt.Sprintf("  %s%s %s\n", treePrefix, box, content))
+				b.WriteString(fmt.Sprintf("  %s%s %s%s\n", treePrefix, box, content, foldBadge))
 			}
 		}
 	}
@@ -1256,7 +1370,11 @@ func (m Model) View() string {
 	case modeAddRecurring:
 		b.WriteString(m.viewAddRecurring() + "\n")
 	case modeAdd:
-		b.WriteString(titleStyle.Render(fmt.Sprintf("❯ Añadir en [%s/%s]: ", m.addDocKey, m.addSection)) + m.input.View() + "\n")
+		if m.addAfter != nil {
+			b.WriteString(titleStyle.Render(fmt.Sprintf("❯ Subtarea de [%s]: ", markdown.CleanTaskTitle(m.addAfter.Text))) + m.input.View() + "\n")
+		} else {
+			b.WriteString(titleStyle.Render(fmt.Sprintf("❯ Añadir en [%s/%s]: ", m.addDocKey, m.addSection)) + m.input.View() + "\n")
+		}
 	case modeEdit:
 		b.WriteString(titleStyle.Render("❯ Editar: ") + m.input.View() + "\n")
 	case modeFilter:
@@ -1278,7 +1396,7 @@ func (m Model) View() string {
 		b.WriteString(mutedStyle.Render("○ Listo") + "\n")
 	}
 
-	b.WriteString(mutedStyle.Render("1-5/tab vistas · j/k mover · space marcar · a añadir · e editar · d borrar · / filtrar · h hechas · r sync · q salir"))
+	b.WriteString(mutedStyle.Render("1-5 vistas · j/k mover · space marcar · a añadir · s sub · z plegar · >/< indent · e editar · d borrar · q salir"))
 	return "\n" + b.String() + "\n"
 }
 

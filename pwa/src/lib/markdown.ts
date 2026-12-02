@@ -20,11 +20,12 @@ export interface TaskRef {
   occurrence: number;
 }
 
-export type OpKind = 'toggle' | 'edit' | 'delete' | 'add';
+export type OpKind = 'toggle' | 'edit' | 'delete' | 'add' | 'indent' | 'outdent';
 
 export interface TaskOp {
   kind: OpKind;
   target: TaskRef;
+  after?: TaskRef;
   done?: boolean;
   newText?: string;
   indent?: string;
@@ -264,6 +265,19 @@ export class MarkdownDocument {
     return this.lines.length;
   }
 
+  private findInsertIndexAfter(parentIdx: number): number {
+    const parentIndent = (this.lines[parentIdx].indent || '').replace(/\t/g, '  ').length;
+    let insertAt = parentIdx + 1;
+    while (insertAt < this.lines.length) {
+      const l = this.lines[insertAt];
+      if (l.kind !== 'task') break;
+      const ind = (l.indent || '').replace(/\t/g, '  ').length;
+      if (ind <= parentIndent) break;
+      insertAt++;
+    }
+    return insertAt;
+  }
+
   applyOps(ops: TaskOp[]): void {
     for (const op of ops) {
       if (op.kind === 'toggle') {
@@ -282,6 +296,30 @@ export class MarkdownDocument {
           line.raw = formatTaskLine(line);
           this.reindex();
         }
+      } else if (op.kind === 'indent') {
+        const idx = this.findTaskIndex(op.target);
+        if (idx >= 0) {
+          const line = this.lines[idx];
+          const cur = line.indent || '';
+          if (cur.replace(/\t/g, '  ').length < 6) {
+            line.indent = cur + '  ';
+            line.raw = formatTaskLine(line);
+          }
+        }
+      } else if (op.kind === 'outdent') {
+        const idx = this.findTaskIndex(op.target);
+        if (idx >= 0) {
+          const line = this.lines[idx];
+          const cur = line.indent || '';
+          if (cur.startsWith('\t')) {
+            line.indent = cur.slice(1);
+          } else if (cur.startsWith('  ')) {
+            line.indent = cur.slice(2);
+          } else if (cur.startsWith(' ')) {
+            line.indent = cur.slice(1);
+          }
+          line.raw = formatTaskLine(line);
+        }
       } else if (op.kind === 'delete') {
         const idx = this.findTaskIndex(op.target);
         if (idx >= 0) {
@@ -289,17 +327,27 @@ export class MarkdownDocument {
           this.reindex();
         }
       } else if (op.kind === 'add') {
+        let indent = op.indent || '';
+        let insertAt = this.findInsertIndex(op.target.section);
+        if (op.after) {
+          const parentIdx = this.findTaskIndex(op.after);
+          if (parentIdx >= 0) {
+            insertAt = this.findInsertIndexAfter(parentIdx);
+            if (!indent) {
+              indent = (this.lines[parentIdx].indent || '') + '  ';
+            }
+          }
+        }
         const newLine: DocLine = {
           raw: '',
           kind: 'task',
-          indent: op.indent || '',
+          indent,
           bullet: '-',
           done: Boolean(op.done),
           checkChar: op.done ? 'x' : ' ',
           text: (op.newText || '').trim(),
         };
         newLine.raw = formatTaskLine(newLine);
-        const insertAt = this.findInsertIndex(op.target.section);
         this.lines.splice(insertAt, 0, newLine);
         this.reindex();
       }
