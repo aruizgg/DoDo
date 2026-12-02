@@ -276,14 +276,24 @@ func legacyToCompactRule(ruleRaw, todayStr string) string {
 }
 
 func ComputeNextDueDate(ruleRaw, _ string, todayStr string) string {
+	return ComputeNextDueDateWithToday(ruleRaw, todayStr, false)
+}
+
+func ComputeNextDueDateWithToday(ruleRaw, todayStr string, includeToday bool) string {
 	trimmed := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(ruleRaw)), "@")
 	if strings.HasPrefix(trimmed, "w:") ||
 		strings.HasPrefix(trimmed, "m:") ||
 		strings.HasPrefix(trimmed, "every:") ||
 		strings.HasPrefix(trimmed, "y:") {
-		return nextFromCompactRule(trimmed, todayStr, false)
+		return nextFromCompactRule(trimmed, todayStr, includeToday)
 	}
-	return nextFromCompactRule(legacyToCompactRule(trimmed, todayStr), todayStr, false)
+	return nextFromCompactRule(legacyToCompactRule(trimmed, todayStr), todayStr, includeToday)
+}
+
+func BuildCompactRecurringTask(title, compactRule, todayStr string) string {
+	cleanRule := strings.TrimPrefix(strings.TrimSpace(compactRule), "@")
+	initialDue := ComputeNextDueDateWithToday("@"+cleanRule, todayStr, true)
+	return fmt.Sprintf("%s @%s @%s", strings.TrimSpace(title), cleanRule, initialDue)
 }
 
 func RescheduleTaskText(taskText, todayStr string) (string, string) {

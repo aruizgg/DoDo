@@ -21,11 +21,77 @@ type viewMode int
 const (
 	modeList viewMode = iota
 	modeAdd
+	modeAddRecurring
 	modeEdit
 	modeFilter
 	modeConfirmDelete
 	modeSetup
 )
+
+type recKind int
+
+const (
+	recWeekly recKind = iota
+	recMonthly
+	recInterval
+	recYearly
+)
+
+type recWizard struct {
+	focus        int // 0=title, 1=kind, 2=detail
+	kind         recKind
+	weekdays     [7]bool // Mon..Sun
+	dayCursor    int
+	monthDay     int
+	monthLast    bool
+	intervalDays int
+	yearMonth    int
+	yearDay      int
+}
+
+var weekdayCodes = [7]string{"mon", "tue", "wed", "thu", "fri", "sat", "sun"}
+var weekdayLabels = [7]string{"L", "M", "X", "J", "V", "S", "D"}
+
+func newRecWizard() recWizard {
+	now := time.Now()
+	w := recWizard{
+		focus:        0,
+		kind:         recWeekly,
+		monthDay:     now.Day(),
+		intervalDays: 14,
+		yearMonth:    int(now.Month()),
+		yearDay:      now.Day(),
+	}
+	w.weekdays[0] = true // Default Monday
+	return w
+}
+
+func (w recWizard) compactRule() string {
+	switch w.kind {
+	case recWeekly:
+		selected := make([]string, 0, 7)
+		for i, on := range w.weekdays {
+			if on {
+				selected = append(selected, weekdayCodes[i])
+			}
+		}
+		if len(selected) == 0 {
+			selected = append(selected, "mon")
+		}
+		return "w:" + strings.Join(selected, ",")
+	case recMonthly:
+		if w.monthLast {
+			return "m:last"
+		}
+		return fmt.Sprintf("m:%d", w.monthDay)
+	case recInterval:
+		return fmt.Sprintf("every:%dd", w.intervalDays)
+	case recYearly:
+		return fmt.Sprintf("y:%02d-%02d", w.yearMonth, w.yearDay)
+	default:
+		return "w:mon"
+	}
+}
 
 type tabID int
 
@@ -108,6 +174,7 @@ type Model struct {
 	addSection string
 	editDocKey docKey
 	editTarget markdown.TaskRef
+	recWiz     recWizard
 
 	setupInputs []textinput.Model
 	setupFocus  int
@@ -565,6 +632,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch m.mode {
 		case modeSetup:
 			return m.updateSetup(msg)
+		case modeAddRecurring:
+			return m.updateAddRecurring(msg)
 		case modeAdd, modeEdit, modeFilter:
 			return m.updateInput(msg)
 		case modeConfirmDelete:
@@ -721,6 +790,13 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.addSection = secs[0]
 		}
 		m.input.SetValue("")
+		if m.addDocKey == docRecurring {
+			m.recWiz = newRecWizard()
+			m.input.Placeholder = "Nombre de la tarea recurrente..."
+			m.input.Focus()
+			m.mode = modeAddRecurring
+			return m, textinput.Blink
+		}
 		m.input.Placeholder = "Nueva tarea..."
 		m.input.Focus()
 		m.mode = modeAdd
@@ -773,6 +849,172 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, textinput.Blink
 	}
 	return m, nil
+}
+
+func (m Model) updateAddRecurring(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+	switch key {
+	case "esc":
+		m.input.Blur()
+		m.mode = modeList
+		return m, nil
+	case "tab", "down":
+		m.recWiz.focus = (m.recWiz.focus + 1) % 3
+		if m.recWiz.focus == 0 {
+			m.input.Focus()
+			return m, textinput.Blink
+		}
+		m.input.Blur()
+		return m, nil
+	case "shift+tab", "up":
+		m.recWiz.focus = (m.recWiz.focus + 2) % 3
+		if m.recWiz.focus == 0 {
+			m.input.Focus()
+			return m, textinput.Blink
+		}
+		m.input.Blur()
+		return m, nil
+	case "ctrl+s":
+		return m.commitAddRecurring()
+	}
+
+	switch m.recWiz.focus {
+	case 0: // Title text input
+		if key == "enter" {
+			m.recWiz.focus = 1
+			m.input.Blur()
+			return m, nil
+		}
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(msg)
+		return m, cmd
+
+	case 1: // Recurrence kind selector
+		switch key {
+		case "left", "h":
+			m.recWiz.kind = (m.recWiz.kind + 3) % 4
+		case "right", "l":
+			m.recWiz.kind = (m.recWiz.kind + 1) % 4
+		case "1":
+			m.recWiz.kind = recWeekly
+		case "2":
+			m.recWiz.kind = recMonthly
+		case "3":
+			m.recWiz.kind = recInterval
+		case "4":
+			m.recWiz.kind = recYearly
+		case "enter":
+			m.recWiz.focus = 2
+		}
+		return m, nil
+
+	case 2: // Kind-specific detail
+		if key == "enter" {
+			return m.commitAddRecurring()
+		}
+		switch m.recWiz.kind {
+		case recWeekly:
+			switch key {
+			case "left", "h":
+				m.recWiz.dayCursor = (m.recWiz.dayCursor + 6) % 7
+			case "right", "l":
+				m.recWiz.dayCursor = (m.recWiz.dayCursor + 1) % 7
+			case " ":
+				m.toggleRecWeekday(m.recWiz.dayCursor)
+			case "1", "2", "3", "4", "5", "6", "7":
+				idx := int(key[0] - '1')
+				m.recWiz.dayCursor = idx
+				m.toggleRecWeekday(idx)
+			}
+		case recMonthly:
+			switch key {
+			case "left", "h", "-":
+				m.recWiz.monthLast = false
+				m.recWiz.monthDay--
+				if m.recWiz.monthDay < 1 {
+					m.recWiz.monthDay = 31
+				}
+			case "right", "l", "+", "=":
+				m.recWiz.monthLast = false
+				m.recWiz.monthDay++
+				if m.recWiz.monthDay > 31 {
+					m.recWiz.monthDay = 1
+				}
+			case "u", " ":
+				m.recWiz.monthLast = !m.recWiz.monthLast
+			}
+		case recInterval:
+			switch key {
+			case "left", "h", "-":
+				if m.recWiz.intervalDays > 1 {
+					m.recWiz.intervalDays--
+				}
+			case "right", "l", "+", "=":
+				if m.recWiz.intervalDays < 365 {
+					m.recWiz.intervalDays++
+				}
+			}
+		case recYearly:
+			switch key {
+			case "left", "h", "-":
+				m.recWiz.yearDay--
+				if m.recWiz.yearDay < 1 {
+					m.recWiz.yearDay = 31
+				}
+			case "right", "l", "+", "=":
+				m.recWiz.yearDay++
+				if m.recWiz.yearDay > 31 {
+					m.recWiz.yearDay = 1
+				}
+			case "[":
+				m.recWiz.yearMonth--
+				if m.recWiz.yearMonth < 1 {
+					m.recWiz.yearMonth = 12
+				}
+			case "]":
+				m.recWiz.yearMonth++
+				if m.recWiz.yearMonth > 12 {
+					m.recWiz.yearMonth = 1
+				}
+			}
+		}
+		return m, nil
+	}
+	return m, nil
+}
+
+func (m *Model) toggleRecWeekday(idx int) {
+	if m.recWiz.weekdays[idx] {
+		count := 0
+		for _, on := range m.recWiz.weekdays {
+			if on {
+				count++
+			}
+		}
+		if count > 1 {
+			m.recWiz.weekdays[idx] = false
+		}
+	} else {
+		m.recWiz.weekdays[idx] = true
+	}
+}
+
+func (m Model) commitAddRecurring() (tea.Model, tea.Cmd) {
+	title := strings.TrimSpace(m.input.Value())
+	m.input.Blur()
+	m.mode = modeList
+	if title == "" {
+		return m, nil
+	}
+	finalText := title
+	if markdown.ExtractRecurrenceRule(title) == "" {
+		finalText = markdown.BuildCompactRecurringTask(title, m.recWiz.compactRule(), markdown.TodayISO())
+	}
+	return m, m.queueOp(docRecurring, markdown.Op{
+		Kind:    markdown.OpAdd,
+		Target:  markdown.TaskRef{Section: m.addSection},
+		NewText: finalText,
+	}, "", "")
 }
 
 func (m Model) updateInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -1011,6 +1253,8 @@ func (m Model) View() string {
 	// Contextual prompt
 	b.WriteString("\n")
 	switch m.mode {
+	case modeAddRecurring:
+		b.WriteString(m.viewAddRecurring() + "\n")
 	case modeAdd:
 		b.WriteString(titleStyle.Render(fmt.Sprintf("❯ Añadir en [%s/%s]: ", m.addDocKey, m.addSection)) + m.input.View() + "\n")
 	case modeEdit:
@@ -1036,6 +1280,79 @@ func (m Model) View() string {
 
 	b.WriteString(mutedStyle.Render("1-5/tab vistas · j/k mover · space marcar · a añadir · e editar · d borrar · / filtrar · h hechas · r sync · q salir"))
 	return "\n" + b.String() + "\n"
+}
+
+func (m Model) viewAddRecurring() string {
+	var b strings.Builder
+	b.WriteString(titleStyle.Render("❯ Nueva tarea recurrente (_Recurrentes.md)") + "\n\n")
+
+	prefix := func(step int) string {
+		if m.recWiz.focus == step {
+			return lipgloss.NewStyle().Foreground(colorAccent).Bold(true).Render("▶ ")
+		}
+		return "  "
+	}
+
+	// Row 0: Title
+	b.WriteString(prefix(0) + mutedStyle.Render("Nombre: ") + m.input.View() + "\n")
+
+	// Row 1: Kind
+	kinds := []string{"SEMANAL", "MENSUAL", "CADA N DÍAS", "ANUAL"}
+	var kindParts []string
+	for i, name := range kinds {
+		if recKind(i) == m.recWiz.kind {
+			kindParts = append(kindParts, lipgloss.NewStyle().Foreground(colorPurple).Bold(true).Render("["+name+"]"))
+		} else {
+			kindParts = append(kindParts, mutedStyle.Render(" "+name+" "))
+		}
+	}
+	b.WriteString(prefix(1) + mutedStyle.Render("Tipo:   ") + strings.Join(kindParts, " ") + "\n")
+
+	// Row 2: Detail
+	var detail string
+	switch m.recWiz.kind {
+	case recWeekly:
+		var days []string
+		for i, lbl := range weekdayLabels {
+			txt := " " + lbl + " "
+			if m.recWiz.weekdays[i] {
+				txt = "[" + lbl + "]"
+			}
+			st := mutedStyle
+			if m.recWiz.weekdays[i] {
+				st = lipgloss.NewStyle().Foreground(colorAccent).Bold(true)
+			}
+			if m.recWiz.focus == 2 && m.recWiz.dayCursor == i {
+				st = st.Background(colorSurface).Underline(true)
+			}
+			days = append(days, st.Render(txt))
+		}
+		detail = strings.Join(days, " ") + mutedStyle.Render("  (←/→ + space o 1-7)")
+	case recMonthly:
+		if m.recWiz.monthLast {
+			detail = lipgloss.NewStyle().Foreground(colorAccent).Bold(true).Render("[Último día del mes]") +
+				mutedStyle.Render("  (u cambiar · ←/→ día)")
+		} else {
+			detail = lipgloss.NewStyle().Foreground(colorAccent).Bold(true).Render(fmt.Sprintf("[Día %d de cada mes]", m.recWiz.monthDay)) +
+				mutedStyle.Render("  (←/→ ajustar · u último día)")
+		}
+	case recInterval:
+		detail = lipgloss.NewStyle().Foreground(colorAccent).Bold(true).Render(fmt.Sprintf("[Cada %d días]", m.recWiz.intervalDays)) +
+			mutedStyle.Render("  (←/→ o -/+ ajustar)")
+	case recYearly:
+		detail = lipgloss.NewStyle().Foreground(colorAccent).Bold(true).Render(fmt.Sprintf("[%02d/%02d cada año]", m.recWiz.yearDay, m.recWiz.yearMonth)) +
+			mutedStyle.Render("  (←/→ día · [/] mes)")
+	}
+	b.WriteString(prefix(2) + mutedStyle.Render("Regla:  ") + detail + "\n")
+
+	rule := m.recWiz.compactRule()
+	nextDue := markdown.ComputeNextDueDateWithToday("@"+rule, markdown.TodayISO(), true)
+	b.WriteString("\n" + mutedStyle.Render("  Token: ") +
+		lipgloss.NewStyle().Foreground(colorPurple).Render("@"+rule) + " " +
+		lipgloss.NewStyle().Foreground(colorAccent).Render("@"+nextDue) +
+		mutedStyle.Render("  (Tab cambiar · Enter guardar · Esc cancelar)"))
+
+	return boxStyle.Render(b.String())
 }
 
 func (m Model) viewSetup() string {
