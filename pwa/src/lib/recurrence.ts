@@ -1,31 +1,67 @@
-const WEEKDAYS: Record<string, number> = {
-  sunday: 0,
+export type WeekdayCode = 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat' | 'sun';
+
+const CODE_TO_DOW: Record<WeekdayCode, number> = {
   sun: 0,
-  domingo: 0,
-  monday: 1,
   mon: 1,
-  lunes: 1,
-  tuesday: 2,
   tue: 2,
-  martes: 2,
-  wednesday: 3,
   wed: 3,
-  miercoles: 3,
-  miércoles: 3,
-  thursday: 4,
   thu: 4,
-  jueves: 4,
-  friday: 5,
   fri: 5,
-  viernes: 5,
-  saturday: 6,
   sat: 6,
-  sabado: 6,
-  sábado: 6,
 };
 
-const DUE_RE = /📅\s*(\d{4}-\d{2}-\d{2})/u;
-const RECUR_RE = /🔁\s*([^📅✅⏳🛫➕🔺⏫🔼🔽⏬#]+)/u;
+const CODE_TO_ES: Record<WeekdayCode, string> = {
+  mon: 'Lun',
+  tue: 'Mar',
+  wed: 'Mié',
+  thu: 'Jue',
+  fri: 'Vie',
+  sat: 'Sáb',
+  sun: 'Dom',
+};
+
+const LEGACY_WEEKDAYS: Record<string, WeekdayCode> = {
+  sunday: 'sun',
+  sun: 'sun',
+  domingo: 'sun',
+  dom: 'sun',
+  monday: 'mon',
+  mon: 'mon',
+  lunes: 'mon',
+  lun: 'mon',
+  tuesday: 'tue',
+  tue: 'tue',
+  martes: 'tue',
+  mar: 'tue',
+  wednesday: 'wed',
+  wed: 'wed',
+  miercoles: 'wed',
+  miércoles: 'wed',
+  mie: 'wed',
+  thursday: 'thu',
+  thu: 'thu',
+  jueves: 'thu',
+  jue: 'thu',
+  friday: 'fri',
+  fri: 'fri',
+  viernes: 'fri',
+  vie: 'fri',
+  saturday: 'sat',
+  sat: 'sat',
+  sabado: 'sat',
+  sábado: 'sat',
+  sab: 'sat',
+};
+
+// Compact structured tokens:
+//   @w:mon,thu   | @m:15 | @m:last | @every:14d | @y:03-15
+//   @2026-12-08  (due date)
+const COMPACT_DUE_RE = /(?:^|\s)@(\d{4}-\d{2}-\d{2})(?=\s|$)/;
+const COMPACT_RULE_RE = /(?:^|\s)@(w:[a-z,]+|m:(?:last|\d{1,2})|every:\d+[dwmy]|y:\d{2}-\d{2})(?=\s|$)/i;
+
+// Legacy Obsidian Tasks tokens (backward-compatible)
+const LEGACY_DUE_RE = /📅\s*(\d{4}-\d{2}-\d{2})/u;
+const LEGACY_RECUR_RE = /🔁\s*([^📅✅⏳🛫➕🔺⏫🔼🔽⏬#@]+)/u;
 const DONE_DATE_RE = /\s*✅\s*\d{4}-\d{2}-\d{2}/gu;
 
 export function formatIsoDate(d: Date): string {
@@ -45,18 +81,56 @@ export function todayIso(now: Date = new Date()): string {
 }
 
 export function extractDueDate(text: string): string | undefined {
-  const m = text.match(DUE_RE);
-  return m ? m[1] : undefined;
+  const compact = text.match(COMPACT_DUE_RE);
+  if (compact) return compact[1];
+  const legacy = text.match(LEGACY_DUE_RE);
+  return legacy ? legacy[1] : undefined;
+}
+
+export function extractCompactRule(text: string): string | undefined {
+  const m = text.match(COMPACT_RULE_RE);
+  return m ? m[1].toLowerCase() : undefined;
 }
 
 export function extractRecurrenceRule(text: string): string | undefined {
-  const m = text.match(RECUR_RE);
-  return m ? m[1].trim() : undefined;
+  const compact = extractCompactRule(text);
+  if (compact) return `@${compact}`;
+  const legacy = text.match(LEGACY_RECUR_RE);
+  return legacy ? legacy[1].trim() : undefined;
+}
+
+/**
+ * Formats a compact rule (e.g. `@w:mon,thu`, `@m:15`, `@m:last`, `@every:14d`, `@y:03-15`)
+ * or legacy rule into a concise Spanish terminal badge label.
+ */
+export function formatRecurrenceBadge(ruleRaw: string): string {
+  const r = ruleRaw.trim().toLowerCase().replace(/^@/, '');
+
+  if (r.startsWith('w:')) {
+    const days = r
+      .slice(2)
+      .split(',')
+      .map((d) => CODE_TO_ES[d as WeekdayCode] || d)
+      .filter(Boolean);
+    return days.length > 0 ? days.join(', ') : 'semanal';
+  }
+  if (r.startsWith('m:')) {
+    const val = r.slice(2);
+    return val === 'last' ? 'fin de mes' : `día ${val}/mes`;
+  }
+  if (r.startsWith('every:')) {
+    return `cada ${r.slice(6)}`;
+  }
+  if (r.startsWith('y:')) {
+    const [mm, dd] = r.slice(2).split('-');
+    return `${dd}/${mm} anual`;
+  }
+  return ruleRaw;
 }
 
 export function isTaskDueOrOverdue(text: string, today: string = todayIso()): boolean {
   const due = extractDueDate(text);
-  if (!due) return true; // No due date set yet -> surface it so user sees it
+  if (!due) return true;
   return due <= today;
 }
 
@@ -66,117 +140,172 @@ function addDays(base: Date, days: number): Date {
   return next;
 }
 
-function addMonths(base: Date, months: number): Date {
-  const next = new Date(base.getTime());
-  const origDay = next.getDate();
-  next.setDate(1);
-  next.setMonth(next.getMonth() + months);
-  const maxDay = new Date(next.getFullYear(), next.getMonth() + 1, 0).getDate();
-  next.setDate(Math.min(origDay, maxDay));
-  return next;
+function addMonthsClamped(base: Date, months: number, targetDay?: number, useLast?: boolean): Date {
+  const y = base.getFullYear();
+  const m = base.getMonth() + months;
+  const first = new Date(y, m, 1, 12, 0, 0);
+  const maxDay = new Date(first.getFullYear(), first.getMonth() + 1, 0).getDate();
+  const day = useLast ? maxDay : Math.min(targetDay ?? base.getDate(), maxDay);
+  return new Date(first.getFullYear(), first.getMonth(), day, 12, 0, 0);
 }
 
-function addYears(base: Date, years: number): Date {
-  const next = new Date(base.getTime());
-  next.setFullYear(next.getFullYear() + years);
-  return next;
-}
+function nextFromCompactRule(rule: string, todayStr: string, includeToday: boolean): string {
+  const today = parseIsoDate(todayStr);
 
-function nextWeekdayAfter(base: Date, targetDow: number, minWeeks: number): Date {
-  const currentDow = base.getDay();
-  let diff = (targetDow - currentDow + 7) % 7;
-  if (diff === 0) {
-    diff = 7 * Math.max(1, minWeeks);
-  } else if (minWeeks > 1) {
-    diff += 7 * (minWeeks - 1);
+  // @w:mon,thu -> next matching weekday strictly after today (or >= today if includeToday)
+  if (rule.startsWith('w:')) {
+    const dows = rule
+      .slice(2)
+      .split(',')
+      .map((c) => CODE_TO_DOW[c as WeekdayCode])
+      .filter((n) => n !== undefined);
+    if (dows.length === 0) return formatIsoDate(addDays(today, 7));
+
+    const startOffset = includeToday ? 0 : 1;
+    for (let offset = startOffset; offset <= 7; offset++) {
+      const candidate = addDays(today, offset);
+      if (dows.includes(candidate.getDay())) {
+        return formatIsoDate(candidate);
+      }
+    }
+    return formatIsoDate(addDays(today, 7));
   }
-  return addDays(base, diff);
+
+  // @m:15 or @m:last
+  if (rule.startsWith('m:')) {
+    const val = rule.slice(2);
+    const isLast = val === 'last';
+    const dayNum = isLast ? 31 : Math.max(1, Math.min(31, parseInt(val, 10) || 1));
+
+    const thisMonth = addMonthsClamped(today, 0, dayNum, isLast);
+    const thisMonthIso = formatIsoDate(thisMonth);
+    if ((includeToday && thisMonthIso >= todayStr) || (!includeToday && thisMonthIso > todayStr)) {
+      return thisMonthIso;
+    }
+    return formatIsoDate(addMonthsClamped(today, 1, dayNum, isLast));
+  }
+
+  // @every:14d | @every:2w | @every:3m | @every:1y
+  if (rule.startsWith('every:')) {
+    const m = rule.slice(6).match(/^(\d+)([dwmy])$/);
+    if (m) {
+      const n = Math.max(1, parseInt(m[1], 10));
+      const unit = m[2];
+      if (includeToday) return todayStr;
+      if (unit === 'd') return formatIsoDate(addDays(today, n));
+      if (unit === 'w') return formatIsoDate(addDays(today, n * 7));
+      if (unit === 'm') return formatIsoDate(addMonthsClamped(today, n));
+      if (unit === 'y') {
+        const next = new Date(today.getTime());
+        next.setFullYear(next.getFullYear() + n);
+        return formatIsoDate(next);
+      }
+    }
+  }
+
+  // @y:MM-DD
+  if (rule.startsWith('y:')) {
+    const [mm, dd] = rule.slice(2).split('-').map(Number);
+    const thisYear = new Date(today.getFullYear(), (mm || 1) - 1, dd || 1, 12, 0, 0);
+    const thisYearIso = formatIsoDate(thisYear);
+    if ((includeToday && thisYearIso >= todayStr) || (!includeToday && thisYearIso > todayStr)) {
+      return thisYearIso;
+    }
+    return formatIsoDate(new Date(today.getFullYear() + 1, (mm || 1) - 1, dd || 1, 12, 0, 0));
+  }
+
+  return formatIsoDate(addDays(today, 7));
 }
 
 /**
- * Computes the next due date (YYYY-MM-DD) for an Obsidian Tasks recurrence rule.
- * Supports: every [N] day(s), every [N] week(s) [on Weekday], every [N] month(s),
- * every [N] year(s), and optional "when done".
+ * Converts a legacy Obsidian Tasks rule ("every week on Monday") into our compact rule
+ * so both formats share the exact same deterministic scheduler.
  */
-export function computeNextDueDate(
-  ruleRaw: string,
-  currentDue?: string,
-  todayStr: string = todayIso()
-): string {
+function legacyToCompactRule(ruleRaw: string, todayStr: string): string {
   const rule = ruleRaw.toLowerCase().trim();
-  const whenDone = rule.includes('when done');
-  const todayDate = parseIsoDate(todayStr);
-
-  // Base date: if "when done" or no currentDue, compute from today; otherwise from currentDue
-  let base = whenDone || !currentDue ? todayDate : parseIsoDate(currentDue);
-
   const countMatch = rule.match(/every\s+(\d+)\s+(day|days|week|weeks|month|months|year|years|día|días|semana|semanas|mes|meses|año|años)/i);
   const interval = countMatch ? Math.max(1, parseInt(countMatch[1], 10)) : 1;
 
-  // Check if a specific weekday is mentioned (e.g. "every week on Monday")
-  let targetWeekday: number | undefined;
-  for (const [name, dow] of Object.entries(WEEKDAYS)) {
-    const re = new RegExp(`\\b${name}\\b`, 'i');
-    if (re.test(rule)) {
-      targetWeekday = dow;
-      break;
+  for (const [name, code] of Object.entries(LEGACY_WEEKDAYS)) {
+    if (new RegExp(`\\b${name}\\b`, 'i').test(rule) && interval === 1) {
+      return `w:${code}`;
     }
   }
-
-  const stepOnce = (d: Date): Date => {
-    if (/month|mes/.test(rule)) {
-      return addMonths(d, interval);
-    }
-    if (/year|año/.test(rule)) {
-      return addYears(d, interval);
-    }
-    if (/week|semana/.test(rule) || targetWeekday !== undefined) {
-      if (targetWeekday !== undefined) {
-        return nextWeekdayAfter(d, targetWeekday, interval);
-      }
-      return addDays(d, 7 * interval);
-    }
-    // Default: daily
-    return addDays(d, interval);
-  };
-
-  let next = stepOnce(base);
-  // If not "when done" and the old due date was far in the past, advance until > today
-  if (!whenDone) {
-    let guard = 0;
-    while (formatIsoDate(next) <= todayStr && guard < 100) {
-      next = stepOnce(next);
-      guard++;
-    }
+  if (/month|mes/.test(rule)) {
+    if (interval > 1) return `every:${interval}m`;
+    const dayNum = parseIsoDate(todayStr).getDate();
+    return `m:${dayNum}`;
   }
-
-  return formatIsoDate(next);
+  if (/year|año/.test(rule)) {
+    const d = parseIsoDate(todayStr);
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return `y:${mm}-${dd}`;
+  }
+  if (/week|semana/.test(rule)) {
+    return `every:${interval}w`;
+  }
+  return `every:${interval}d`;
 }
 
 /**
- * Rewrites a recurring task's text with the newly scheduled 📅 YYYY-MM-DD date,
- * stripping any old ✅ completion timestamp.
+ * Computes the next due date (YYYY-MM-DD) for either compact (`@w:mon`, `@m:15`, `@every:14d`)
+ * or legacy Obsidian Tasks recurrence rules.
+ */
+export function computeNextDueDate(
+  ruleRaw: string,
+  _currentDue?: string,
+  todayStr: string = todayIso(),
+  includeToday = false
+): string {
+  const trimmed = ruleRaw.trim().toLowerCase();
+  const compact = trimmed.startsWith('@') ? trimmed.slice(1) : trimmed;
+  if (/^(w:|m:|every:|y:)/.test(compact)) {
+    return nextFromCompactRule(compact, todayStr, includeToday);
+  }
+  const converted = legacyToCompactRule(trimmed, todayStr);
+  return nextFromCompactRule(converted, todayStr, includeToday);
+}
+
+/**
+ * Rewrites a recurring task's text with the newly scheduled due date,
+ * preserving compact `@YYYY-MM-DD` (or updating legacy `📅 YYYY-MM-DD`).
  */
 export function rescheduleTaskText(
   taskText: string,
   todayStr: string = todayIso()
 ): { nextText: string; nextDue: string } {
-  const rule = extractRecurrenceRule(taskText) || 'every week';
+  const compactRule = extractCompactRule(taskText);
+  const rule = compactRule ? `@${compactRule}` : extractRecurrenceRule(taskText) || '@every:7d';
   const currentDue = extractDueDate(taskText);
-  const nextDue = computeNextDueDate(rule, currentDue, todayStr);
+  const nextDue = computeNextDueDate(rule, currentDue, todayStr, false);
 
   let cleaned = taskText.replace(DONE_DATE_RE, '').trim();
-  if (DUE_RE.test(cleaned)) {
-    cleaned = cleaned.replace(DUE_RE, `📅 ${nextDue}`);
+
+  if (COMPACT_DUE_RE.test(cleaned)) {
+    cleaned = cleaned.replace(COMPACT_DUE_RE, (m) => (m.startsWith(' ') ? ` @${nextDue}` : `@${nextDue}`));
+  } else if (LEGACY_DUE_RE.test(cleaned)) {
+    cleaned = cleaned.replace(LEGACY_DUE_RE, `📅 ${nextDue}`);
   } else {
-    cleaned = `${cleaned} 📅 ${nextDue}`;
+    cleaned = `${cleaned} @${nextDue}`;
   }
+
   return { nextText: cleaned, nextDue };
 }
 
 /**
- * Reads `last_reset: YYYY-MM-DD` from YAML frontmatter if present.
+ * Builds a clean compact recurring task line from title + rule (e.g. `w:mon,thu` or `m:15`).
  */
+export function buildCompactRecurringTask(
+  title: string,
+  compactRule: string,
+  todayStr: string = todayIso()
+): string {
+  const cleanRule = compactRule.replace(/^@/, '');
+  const initialDue = computeNextDueDate(`@${cleanRule}`, undefined, todayStr, true);
+  return `${title.trim()} @${cleanRule} @${initialDue}`;
+}
+
 export function getLastResetDate(content: string): string | undefined {
   const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
   if (!fmMatch) return undefined;
@@ -184,9 +313,6 @@ export function getLastResetDate(content: string): string | undefined {
   return lineMatch ? lineMatch[1] : undefined;
 }
 
-/**
- * Updates or inserts `last_reset: YYYY-MM-DD` in YAML frontmatter.
- */
 export function setLastResetDate(content: string, dateStr: string): string {
   const lineEnding = content.includes('\r\n') ? '\r\n' : '\n';
   const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
@@ -202,10 +328,6 @@ export function setLastResetDate(content: string, dateStr: string): string {
   return `---${lineEnding}last_reset: ${dateStr}${lineEnding}---${lineEnding}${lineEnding}${trimmed}`;
 }
 
-/**
- * Resets all checkboxes in `_Rutinas.md` to unchecked and updates `last_reset`.
- * Returns the reset markdown and a summary of completed tasks from the previous day.
- */
 export function resetRoutinesContent(
   content: string,
   todayStr: string = todayIso()
@@ -235,9 +357,6 @@ export function resetRoutinesContent(
   return { resetContent, completedNames, totalCount, prevDate };
 }
 
-/**
- * Derives sibling `_*.md` file paths in the same directory as the configured `_ToDo.md`.
- */
 export function deriveSiblingPath(todoPath: string, filename: string): string {
   const clean = todoPath.replace(/^\/+/, '');
   const slashIdx = clean.lastIndexOf('/');

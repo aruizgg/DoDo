@@ -1,3 +1,5 @@
+import { formatRecurrenceBadge } from './recurrence';
+
 export interface ParsedTaskDisplay {
   segments: { text: string; bold: boolean }[];
   dueDate?: string;
@@ -7,9 +9,11 @@ export interface ParsedTaskDisplay {
   tags: string[];
 }
 
-const DUE_RE = /📅\s*(\d{4}-\d{2}-\d{2})/u;
+const COMPACT_DUE_RE = /(?:^|\s)@(\d{4}-\d{2}-\d{2})(?=\s|$)/;
+const COMPACT_RULE_RE = /(?:^|\s)@(w:[a-z,]+|m:(?:last|\d{1,2})|every:\d+[dwmy]|y:\d{2}-\d{2})(?=\s|$)/i;
+const LEGACY_DUE_RE = /📅\s*(\d{4}-\d{2}-\d{2})/u;
 const DONE_RE = /✅\s*(\d{4}-\d{2}-\d{2})/u;
-const RECUR_RE = /🔁\s*([^📅✅⏳🛫➕🔺⏫🔼🔽⏬#]+)/u;
+const LEGACY_RECUR_RE = /🔁\s*([^📅✅⏳🛫➕🔺⏫🔼🔽⏬#@]+)/u;
 const TAG_RE = /(?:^|\s)(#[a-zA-Z0-9_\-/]+)/g;
 
 function todayIso(): string {
@@ -39,19 +43,20 @@ function parseBoldSegments(text: string): { text: string; bold: boolean }[] {
   return parts.length > 0 ? parts : [{ text, bold: false }];
 }
 
-/**
- * Extracts Obsidian Tasks metadata (due date, recurrence, completion date, tags)
- * and markdown bold formatting purely for clean terminal-style rendering.
- * Never mutates the underlying markdown stored in GitHub.
- */
 export function parseTaskDisplay(rawText: string, isDone: boolean): ParsedTaskDisplay {
   let clean = rawText;
 
   let dueDate: string | undefined;
-  const dueMatch = clean.match(DUE_RE);
-  if (dueMatch) {
-    dueDate = dueMatch[1];
-    clean = clean.replace(DUE_RE, ' ');
+  const compactDue = clean.match(COMPACT_DUE_RE);
+  if (compactDue) {
+    dueDate = compactDue[1];
+    clean = clean.replace(COMPACT_DUE_RE, ' ');
+  } else {
+    const legacyDue = clean.match(LEGACY_DUE_RE);
+    if (legacyDue) {
+      dueDate = legacyDue[1];
+      clean = clean.replace(LEGACY_DUE_RE, ' ');
+    }
   }
 
   let doneDate: string | undefined;
@@ -62,10 +67,16 @@ export function parseTaskDisplay(rawText: string, isDone: boolean): ParsedTaskDi
   }
 
   let recurrence: string | undefined;
-  const recurMatch = clean.match(RECUR_RE);
-  if (recurMatch) {
-    recurrence = recurMatch[1].trim();
-    clean = clean.replace(RECUR_RE, ' ');
+  const compactRule = clean.match(COMPACT_RULE_RE);
+  if (compactRule) {
+    recurrence = formatRecurrenceBadge(`@${compactRule[1]}`);
+    clean = clean.replace(COMPACT_RULE_RE, ' ');
+  } else {
+    const legacyRecur = clean.match(LEGACY_RECUR_RE);
+    if (legacyRecur) {
+      recurrence = formatRecurrenceBadge(legacyRecur[1].trim());
+      clean = clean.replace(LEGACY_RECUR_RE, ' ');
+    }
   }
 
   const tags: string[] = [];

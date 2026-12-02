@@ -13,6 +13,12 @@ import {
 } from 'lucide-react';
 import { SettingsModal } from './components/SettingsModal';
 import {
+  defaultRecurrenceDraft,
+  draftToCompactRule,
+  RecurrencePicker,
+  type RecurrenceDraft,
+} from './components/RecurrencePicker';
+import {
   fetchFile,
   prependLogEntry,
   syncFileOps,
@@ -21,8 +27,10 @@ import {
 } from './lib/github';
 import { MarkdownDocument, taskToRef, type TaskItem, type TaskOp } from './lib/markdown';
 import {
+  buildCompactRecurringTask,
   deriveSiblingPath,
   extractDueDate,
+  extractRecurrenceRule,
   getLastResetDate,
   isTaskDueOrOverdue,
   rescheduleTaskText,
@@ -80,6 +88,7 @@ export function App() {
   const [newTaskText, setNewTaskText] = useState<string>('');
   const [newTargetDoc, setNewTargetDoc] = useState<EditableDocKey>('todo');
   const [newTargetSection, setNewTargetSection] = useState<string>('');
+  const [recurDraft, setRecurDraft] = useState<RecurrenceDraft>(() => defaultRecurrenceDraft());
 
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [editingText, setEditingText] = useState<string>('');
@@ -445,14 +454,20 @@ export function App() {
 
   const handleAdd = (e: React.FormEvent) => {
     e.preventDefault();
-    const text = newTaskText.trim();
-    if (!text) return;
+    const raw = newTaskText.trim();
+    if (!raw) return;
+
+    let finalText = raw;
+    if (newTargetDoc === 'recurring' && !extractRecurrenceRule(raw)) {
+      const rule = draftToCompactRule(recurDraft);
+      finalText = buildCompactRecurringTask(raw, rule, todayIso());
+    }
 
     const section = newTargetSection || targetSections[0] || '';
     enqueueOp(newTargetDoc, {
       kind: 'add',
       target: { section, text: '', occurrence: 0 },
-      newText: text,
+      newText: finalText,
       done: false,
     });
     setNewTaskText('');
@@ -1048,6 +1063,9 @@ export function App() {
           onSubmit={handleAdd}
           className="safe-bottom fixed inset-x-0 bottom-0 z-20 mx-auto max-w-xl border-t border-[#292e42] bg-[#0f111a]/95 px-3 pt-2 backdrop-blur-sm"
         >
+          {newTargetDoc === 'recurring' && (
+            <RecurrencePicker value={recurDraft} onChange={setRecurDraft} />
+          )}
           <div className="mb-1.5 flex flex-wrap items-center gap-2 text-[10px] text-[#565f89]">
             <span>target:</span>
             <select
@@ -1083,7 +1101,7 @@ export function App() {
                 newTargetDoc === 'routines'
                   ? 'nuevo hábito diario...'
                   : newTargetDoc === 'recurring'
-                    ? 'ej: **Cortar pelo** 🔁 every month'
+                    ? 'nombre de la tarea recurrente...'
                     : 'nueva tarea...'
               }
               className="flex-1 bg-transparent px-2.5 py-2.5 text-xs text-[#c0caf5] placeholder-[#414868] focus:outline-none"

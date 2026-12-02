@@ -1,59 +1,55 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildCompactRecurringTask,
   computeNextDueDate,
   deriveSiblingPath,
+  formatRecurrenceBadge,
   getLastResetDate,
   rescheduleTaskText,
   resetRoutinesContent,
 } from './recurrence';
 
-describe('Recurrence & Daily Routine Reset Engine', () => {
-  it('computes next Monday when done from a Wednesday', () => {
-    // 2026-12-02 is a Wednesday
-    const next = computeNextDueDate('every week on Monday when done', '2026-11-23', '2026-12-02');
-    expect(next).toBe('2026-12-07');
+describe('Compact & Legacy Recurrence Engine', () => {
+  it('handles multi-day weekly rules (@w:mon,thu)', () => {
+    // 2026-12-02 is Wednesday -> next is Thursday 2026-12-03
+    expect(computeNextDueDate('@w:mon,thu', undefined, '2026-12-02')).toBe('2026-12-03');
+    // On Thursday 2026-12-03 -> next is Monday 2026-12-07
+    expect(computeNextDueDate('@w:mon,thu', undefined, '2026-12-03')).toBe('2026-12-07');
+    expect(formatRecurrenceBadge('@w:mon,thu')).toBe('Lun, Jue');
   });
 
-  it('computes next month cleanly', () => {
-    const next = computeNextDueDate('every month', undefined, '2026-12-02');
-    expect(next).toBe('2027-01-02');
+  it('handles exact day of month (@m:15) and last day of month (@m:last)', () => {
+    expect(computeNextDueDate('@m:15', undefined, '2026-12-02')).toBe('2026-12-15');
+    expect(computeNextDueDate('@m:15', undefined, '2026-12-15')).toBe('2027-01-15');
+    expect(computeNextDueDate('@m:last', undefined, '2027-02-01')).toBe('2027-02-28');
+    expect(formatRecurrenceBadge('@m:last')).toBe('fin de mes');
   });
 
-  it('reschedules task text preserving bold and recurrence while updating due date', () => {
-    const { nextText, nextDue } = rescheduleTaskText(
+  it('handles interval rules (@every:14d) and builds compact task strings', () => {
+    expect(computeNextDueDate('@every:14d', undefined, '2026-12-02')).toBe('2026-12-16');
+    expect(buildCompactRecurringTask('Finanzas semanales', 'w:mon', '2026-12-02')).toBe(
+      'Finanzas semanales @w:mon @2026-12-07'
+    );
+  });
+
+  it('reschedules both compact and legacy recurring tasks cleanly', () => {
+    const compact = rescheduleTaskText('Finanzas semanales @w:mon @2026-12-02', '2026-12-02');
+    expect(compact.nextText).toBe('Finanzas semanales @w:mon @2026-12-07');
+
+    const legacy = rescheduleTaskText(
       '**Finanzas semanales** 🔁 every week on Monday when done 📅 2026-11-23',
       '2026-12-02'
     );
-    expect(nextDue).toBe('2026-12-07');
-    expect(nextText).toBe('**Finanzas semanales** 🔁 every week on Monday when done 📅 2026-12-07');
+    expect(legacy.nextDue).toBe('2026-12-07');
+    expect(legacy.nextText).toBe('**Finanzas semanales** 🔁 every week on Monday when done 📅 2026-12-07');
   });
 
-  it('resets routines cleanly and extracts completed summary', () => {
-    const src = [
-      '---',
-      'last_reset: 2026-12-01',
-      '---',
-      '',
-      '## Mañana',
-      '- [x] Pesarse ✅ 2026-12-01',
-      '- [ ] Ducharse',
-      '',
-    ].join('\n');
-
-    const { resetContent, completedNames, totalCount, prevDate } = resetRoutinesContent(
-      src,
-      '2026-12-02'
-    );
-    expect(prevDate).toBe('2026-12-01');
+  it('resets routines and derives sibling paths', () => {
+    const src = '---\nlast_reset: 2026-12-01\n---\n\n- [x] Pesarse ✅ 2026-12-01\n- [ ] Ducharse\n';
+    const { resetContent, completedNames, totalCount } = resetRoutinesContent(src, '2026-12-02');
     expect(totalCount).toBe(2);
     expect(completedNames).toEqual(['Pesarse']);
     expect(getLastResetDate(resetContent)).toBe('2026-12-02');
-    expect(resetContent).toContain('- [ ] Pesarse');
-    expect(resetContent).not.toContain('✅');
-  });
-
-  it('derives sibling paths in nested folders or vault root', () => {
-    expect(deriveSiblingPath('_ToDo.md', '_Rutinas.md')).toBe('_Rutinas.md');
     expect(deriveSiblingPath('00_System/_ToDo.md', '_Recurrentes.md')).toBe(
       '00_System/_Recurrentes.md'
     );

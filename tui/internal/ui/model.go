@@ -878,7 +878,7 @@ func formatTaskDisplay(raw string, done bool, today string) string {
 		badges = append(badges, lipgloss.NewStyle().Foreground(col).Render("due:"+due))
 	}
 	if rec != "" {
-		badges = append(badges, lipgloss.NewStyle().Foreground(colorPurple).Render("↻ "+rec))
+		badges = append(badges, lipgloss.NewStyle().Foreground(colorPurple).Render("↻ "+markdown.FormatRecurrenceBadge(rec)))
 	}
 	if len(badges) > 0 {
 		return textPart + "  " + strings.Join(badges, " ")
