@@ -910,7 +910,7 @@ export function App() {
       if (pullDistance > 0) setPullDistance(0);
       return;
     }
-    const damped = Math.min(92, Math.round(dy * 0.48));
+    const damped = Math.round(92 * (1 - Math.exp(-dy / 140)));
     if (damped >= PULL_THRESHOLD && !pullVibratedRef.current) {
       pullVibratedRef.current = true;
       if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
@@ -1118,18 +1118,27 @@ export function App() {
       </header>
 
       {/* Pull-to-refresh terminal indicator */}
-      {pullDistance > 6 && (
-        <div
-          style={{ height: `${pullDistance}px` }}
-          className="flex items-center justify-center overflow-hidden border-b border-[#1f2335] bg-[#131520] text-[11px] transition-[height] duration-75"
+      <div
+        style={{
+          height: `${pullDistance}px`,
+          opacity: pullDistance > 4 ? Math.min(1, pullDistance / 40) : 0,
+          transition:
+            pullStartYRef.current === null
+              ? 'height 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease-out'
+              : 'none',
+        }}
+        className="flex items-center justify-center overflow-hidden border-b border-[#1f2335] bg-[#131520] text-[11px]"
+      >
+        <span
+          className={
+            pullDistance >= PULL_THRESHOLD ? 'font-semibold text-[#7aa2f7]' : 'text-[#565f89]'
+          }
         >
-          <span className={pullDistance >= PULL_THRESHOLD ? 'text-[#7aa2f7] font-semibold' : 'text-[#565f89]'}>
-            {pullDistance >= PULL_THRESHOLD
-              ? '↻ soltar para sincronizar'
-              : '↓ tirar para sincronizar...'}
-          </span>
-        </div>
-      )}
+          {pullDistance >= PULL_THRESHOLD
+            ? '↻ soltar para sincronizar'
+            : '↓ tirar para sincronizar...'}
+        </span>
+      </div>
 
       {/* Main Content */}
       <main className="flex-1 px-3 py-3 pb-28">
