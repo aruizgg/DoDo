@@ -999,7 +999,7 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.mode = modeAdd
 			return m, textinput.Blink
 		}
-	case "z", "o":
+	case "z":
 		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
 			row := vis[m.cursor]
 			if row.childTotal > 0 {
@@ -1050,8 +1050,13 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.filterStr = ""
 			m.clampCursor()
 		}
-	case "h":
+	case "h", "o":
 		m.hideDone = !m.hideDone
+		if m.hideDone {
+			m.statusInfo = "Ocultando tareas hechas"
+		} else {
+			m.statusInfo = "Mostrando tareas hechas"
+		}
 		m.clampCursor()
 	case "r":
 		if !m.syncing && m.client != nil {
@@ -1528,7 +1533,7 @@ func (m Model) View() string {
 		b.WriteString(mutedStyle.Render("○ Listo") + "\n")
 	}
 
-	b.WriteString(mutedStyle.Render("1-6 vistas · j/k nav · J/K orden · m mover · space marcar · a añadir · s sub · z plegar · >/< indent · e editar · d borrar · q salir"))
+	b.WriteString(mutedStyle.Render("1-6 vistas · j/k nav · J/K orden · m mover · space marcar · a añadir · s sub · z plegar · o ocultar · >/< indent · e editar · d borrar · q salir"))
 	return "\n" + b.String() + "\n"
 }
 
