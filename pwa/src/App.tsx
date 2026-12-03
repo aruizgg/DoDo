@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { SettingsModal } from './components/SettingsModal';
+import { SwipeableRow } from './components/SwipeableRow';
 import {
   defaultRecurrenceDraft,
   draftToCompactRule,
@@ -115,6 +116,10 @@ export function App() {
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [editingText, setEditingText] = useState<string>('');
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [pullDistance, setPullDistance] = useState<number>(0);
+  const pullStartYRef = useRef<number | null>(null);
+  const pullStartXRef = useRef<number>(0);
+  const pullVibratedRef = useRef<boolean>(false);
   const [subtaskParent, setSubtaskParent] = useState<{
     docKey: EditableDocKey;
     parent: TaskItem;
@@ -885,8 +890,52 @@ export function App() {
     { id: 'log', label: 'log' },
   ];
 
+  const PULL_THRESHOLD = 64;
+
+  const handlePullStart = (e: React.TouchEvent) => {
+    if (e.touches.length !== 1 || window.scrollY > 2 || syncState === 'syncing') {
+      pullStartYRef.current = null;
+      return;
+    }
+    pullStartYRef.current = e.touches[0].clientY;
+    pullStartXRef.current = e.touches[0].clientX;
+    pullVibratedRef.current = false;
+  };
+
+  const handlePullMove = (e: React.TouchEvent) => {
+    if (pullStartYRef.current === null || e.touches.length !== 1) return;
+    const dy = e.touches[0].clientY - pullStartYRef.current;
+    const dx = e.touches[0].clientX - pullStartXRef.current;
+    if (dy <= 0 || Math.abs(dx) > Math.abs(dy)) {
+      if (pullDistance > 0) setPullDistance(0);
+      return;
+    }
+    const damped = Math.min(92, Math.round(dy * 0.48));
+    if (damped >= PULL_THRESHOLD && !pullVibratedRef.current) {
+      pullVibratedRef.current = true;
+      if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+        navigator.vibrate(12);
+      }
+    }
+    setPullDistance(damped);
+  };
+
+  const handlePullEnd = () => {
+    if (pullDistance >= PULL_THRESHOLD) {
+      void flushAll();
+    }
+    pullStartYRef.current = null;
+    setPullDistance(0);
+  };
+
   return (
-    <div className="mx-auto flex min-h-dvh max-w-xl flex-col bg-[#0f111a] font-mono text-[#c0caf5]">
+    <div
+      onTouchStart={handlePullStart}
+      onTouchMove={handlePullMove}
+      onTouchEnd={handlePullEnd}
+      onTouchCancel={handlePullEnd}
+      className="mx-auto flex min-h-dvh max-w-xl flex-col bg-[#0f111a] font-mono text-[#c0caf5]"
+    >
       {/* Omarchy / Waybar-style top statusline */}
       <header className="sticky top-0 z-20 border-b border-[#292e42] bg-[#0f111a]/95 backdrop-blur-sm">
         <div className="flex items-center justify-between gap-2 px-3.5 pt-3 pb-2">
@@ -1068,6 +1117,20 @@ export function App() {
         )}
       </header>
 
+      {/* Pull-to-refresh terminal indicator */}
+      {pullDistance > 6 && (
+        <div
+          style={{ height: `${pullDistance}px` }}
+          className="flex items-center justify-center overflow-hidden border-b border-[#1f2335] bg-[#131520] text-[11px] transition-[height] duration-75"
+        >
+          <span className={pullDistance >= PULL_THRESHOLD ? 'text-[#7aa2f7] font-semibold' : 'text-[#565f89]'}>
+            {pullDistance >= PULL_THRESHOLD
+              ? '↻ soltar para sincronizar'
+              : '↓ tirar para sincronizar...'}
+          </span>
+        </div>
+      )}
+
       {/* Main Content */}
       <main className="flex-1 px-3 py-3 pb-28">
         {activeTab === 'log' ? (
@@ -1172,9 +1235,46 @@ export function App() {
                           group.docKey === 'recurring' &&
                           (isPendingRecurring || !isTaskDueOrOverdue(task.text, today));
 
+                        const isTodoTopLevel = group.docKey === 'todo' && indentLevel === 0;
+                        const inProx = isProximamenteSection(task.section);
+
                         return (
-                          <li
+                          <SwipeableRow
                             key={`${rowKey}-${task.text}`}
+                            disabled={isEditing}
+                            rightLabel={
+                              isTodoTopLevel
+                                ? inProx
+                                  ? '→ Hoy'
+                                  : '→ Próx'
+                                : group.docKey === 'recurring'
+                                  ? isRecurringInSchedule
+                                    ? '↺ a Hoy'
+                                    : '✓ hecho'
+                                  : task.done
+                                    ? '○ reabrir'
+                                    : '✓ hecho'
+                            }
+                            rightColorClass={
+                              isTodoTopLevel
+                                ? 'text-[#e0af68]'
+                                : group.docKey === 'recurring'
+                                  ? 'text-[#bb9af7]'
+                                  : 'text-[#9ece6a]'
+                            }
+                            leftLabel="✎ editar"
+                            leftColorClass="text-[#7aa2f7]"
+                            onSwipeRight={() => {
+                              if (isTodoTopLevel) {
+                                handleMoveSection(
+                                  task,
+                                  inProx ? hoySectionName : proximamenteSectionName
+                                );
+                              } else {
+                                handleToggle(group.docKey, task);
+                              }
+                            }}
+                            onSwipeLeft={() => startEdit(group.docKey, task)}
                             className={`group flex items-start gap-2 px-3 py-2.5 transition-colors active:bg-[#1f2335] ${
                               task.done || isRecurringInSchedule ? 'bg-[#0f111a]/40' : ''
                             }`}
@@ -1417,7 +1517,7 @@ export function App() {
                                 </button>
                               </>
                             )}
-                          </li>
+                          </SwipeableRow>
                         );
                       });
                     })()}
