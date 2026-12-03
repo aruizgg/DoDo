@@ -20,7 +20,15 @@ export interface TaskRef {
   occurrence: number;
 }
 
-export type OpKind = 'toggle' | 'edit' | 'delete' | 'add' | 'indent' | 'outdent';
+export type OpKind =
+  | 'toggle'
+  | 'edit'
+  | 'delete'
+  | 'add'
+  | 'indent'
+  | 'outdent'
+  | 'move_order'
+  | 'move_section';
 
 export interface TaskOp {
   kind: OpKind;
@@ -29,6 +37,8 @@ export interface TaskOp {
   done?: boolean;
   newText?: string;
   indent?: string;
+  direction?: 'up' | 'down';
+  newSection?: string;
 }
 
 export interface TaskItem {
@@ -45,6 +55,10 @@ const TASK_RE = /^([ \t]*)([-*+])\s+\[([ xX])\]\s?(.*)$/;
 
 function normalizeKey(s: string): string {
   return s.trim().toLowerCase();
+}
+
+function indentWidth(line: DocLine): number {
+  return (line.indent || '').replace(/\t/g, '  ').length;
 }
 
 function formatTaskLine(line: DocLine): string {
@@ -265,17 +279,56 @@ export class MarkdownDocument {
     return this.lines.length;
   }
 
-  private findInsertIndexAfter(parentIdx: number): number {
-    const parentIndent = (this.lines[parentIdx].indent || '').replace(/\t/g, '  ').length;
-    let insertAt = parentIdx + 1;
-    while (insertAt < this.lines.length) {
-      const l = this.lines[insertAt];
+  private getTaskBlockEnd(startIdx: number): number {
+    const baseIndent = indentWidth(this.lines[startIdx]);
+    let end = startIdx + 1;
+    while (end < this.lines.length) {
+      const l = this.lines[end];
       if (l.kind !== 'task') break;
-      const ind = (l.indent || '').replace(/\t/g, '  ').length;
-      if (ind <= parentIndent) break;
-      insertAt++;
+      if (indentWidth(l) <= baseIndent) break;
+      end++;
     }
-    return insertAt;
+    return end;
+  }
+
+  private findInsertIndexAfter(parentIdx: number): number {
+    return this.getTaskBlockEnd(parentIdx);
+  }
+
+  private propagateParentCompletion(startIdx: number): void {
+    let curIdx = startIdx;
+    while (curIdx > 0) {
+      const curIndent = indentWidth(this.lines[curIdx]);
+      if (curIndent === 0) break;
+
+      let parentIdx = -1;
+      for (let i = curIdx - 1; i >= 0; i--) {
+        const l = this.lines[i];
+        if (l.kind === 'heading') break;
+        if (l.kind === 'task' && indentWidth(l) < curIndent) {
+          parentIdx = i;
+          break;
+        }
+      }
+      if (parentIdx < 0) break;
+
+      const parentLine = this.lines[parentIdx];
+      const blockEnd = this.getTaskBlockEnd(parentIdx);
+      if (blockEnd > parentIdx + 1) {
+        let allDone = true;
+        for (let j = parentIdx + 1; j < blockEnd; j++) {
+          if (!this.lines[j].done) {
+            allDone = false;
+            break;
+          }
+        }
+        parentLine.done = allDone;
+        parentLine.checkChar = allDone ? (parentLine.checkChar === 'X' ? 'X' : 'x') : ' ';
+        parentLine.raw = formatTaskLine(parentLine);
+      }
+
+      curIdx = parentIdx;
+    }
   }
 
   applyOps(ops: TaskOp[]): void {
@@ -287,6 +340,7 @@ export class MarkdownDocument {
           line.done = Boolean(op.done);
           line.checkChar = line.done ? (line.checkChar === 'X' ? 'X' : 'x') : ' ';
           line.raw = formatTaskLine(line);
+          this.propagateParentCompletion(idx);
         }
       } else if (op.kind === 'edit') {
         const idx = this.findTaskIndex(op.target);
@@ -320,6 +374,77 @@ export class MarkdownDocument {
           }
           line.raw = formatTaskLine(line);
         }
+      } else if (op.kind === 'move_order') {
+        const idx = this.findTaskIndex(op.target);
+        if (idx < 0 || !op.direction) continue;
+        const blockEnd = this.getTaskBlockEnd(idx);
+        const targetIndent = indentWidth(this.lines[idx]);
+
+        if (op.direction === 'up') {
+          let prevIdx = -1;
+          for (let i = idx - 1; i >= 0; i--) {
+            const l = this.lines[i];
+            if (l.kind === 'heading') break;
+            if (l.kind === 'task') {
+              const w = indentWidth(l);
+              if (w < targetIndent) break;
+              if (w === targetIndent) {
+                prevIdx = i;
+                break;
+              }
+            }
+          }
+          if (prevIdx >= 0) {
+            const prevBlock = this.lines.slice(prevIdx, idx);
+            const curBlock = this.lines.slice(idx, blockEnd);
+            this.lines.splice(prevIdx, blockEnd - prevIdx, ...curBlock, ...prevBlock);
+            this.reindex();
+          }
+        } else if (op.direction === 'down') {
+          if (blockEnd < this.lines.length) {
+            const nextLine = this.lines[blockEnd];
+            if (
+              nextLine.kind === 'task' &&
+              normalizeKey(nextLine.section || '') ===
+                normalizeKey(this.lines[idx].section || '') &&
+              indentWidth(nextLine) === targetIndent
+            ) {
+              const nextEnd = this.getTaskBlockEnd(blockEnd);
+              const curBlock = this.lines.slice(idx, blockEnd);
+              const nextBlock = this.lines.slice(blockEnd, nextEnd);
+              this.lines.splice(idx, nextEnd - idx, ...nextBlock, ...curBlock);
+              this.reindex();
+            }
+          }
+        }
+      } else if (op.kind === 'move_section') {
+        const idx = this.findTaskIndex(op.target);
+        const newSection = (op.newSection || '').trim();
+        if (idx < 0 || !newSection) continue;
+        if (normalizeKey(this.lines[idx].section || '') === normalizeKey(newSection)) continue;
+
+        const blockEnd = this.getTaskBlockEnd(idx);
+        const block = this.lines.splice(idx, blockEnd - idx);
+
+        const targetSecKey = normalizeKey(newSection);
+        const hasHeading = this.lines.some(
+          (l) => l.kind === 'heading' && normalizeKey(l.headingText || '') === targetSecKey
+        );
+        if (!hasHeading) {
+          if (this.lines.length > 0 && this.lines[this.lines.length - 1].raw.trim() !== '') {
+            this.lines.push({ raw: '', kind: 'other' });
+          }
+          this.lines.push({
+            raw: `## ${newSection}`,
+            kind: 'heading',
+            headingLevel: 2,
+            headingText: newSection,
+          });
+        }
+
+        const insertAt = this.findInsertIndex(newSection);
+        this.lines.splice(insertAt, 0, ...block);
+        this.reindex();
       } else if (op.kind === 'delete') {
         const idx = this.findTaskIndex(op.target);
         if (idx >= 0) {

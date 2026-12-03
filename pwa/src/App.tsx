@@ -532,6 +532,11 @@ export function App() {
     [todoDoc]
   );
 
+  const hoySectionName = useMemo(
+    () => todoDoc.sections().find((s) => !isProximamenteSection(s)) || 'Hoy',
+    [todoDoc]
+  );
+
   // Sync quick-add target doc & section with active tab
   useEffect(() => {
     if (activeTab === 'rutinas') {
@@ -612,6 +617,27 @@ export function App() {
   const handleOutdent = (docKey: EditableDocKey, task: TaskItem) => {
     setEditingKey(null);
     enqueueOp(docKey, { kind: 'outdent', target: taskToRef(task) });
+  };
+
+  const handleMoveOrder = (
+    docKey: EditableDocKey,
+    task: TaskItem,
+    direction: 'up' | 'down'
+  ) => {
+    setEditingKey(null);
+    enqueueOp(docKey, { kind: 'move_order', target: taskToRef(task), direction });
+  };
+
+  const handleMoveSection = (task: TaskItem, targetSection: string) => {
+    setEditingKey(null);
+    enqueueOp('todo', {
+      kind: 'move_section',
+      target: taskToRef(task),
+      newSection: targetSection,
+    });
+    showToast(
+      isProximamenteSection(targetSection) ? '→ movida a Próximamente' : '→ movida a Hoy'
+    );
   };
 
   const toggleCollapse = (collapseKey: string) => {
@@ -1235,6 +1261,40 @@ export function App() {
                                       className="border border-[#292e42] bg-[#16161e] px-2 py-1 text-[#a9b1d6]"
                                     >
                                       ⇤ subir nivel
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleMoveOrder(group.docKey, task, 'up')}
+                                    className="border border-[#292e42] bg-[#16161e] px-2 py-1 text-[#a9b1d6] active:border-[#7aa2f7] active:text-[#7aa2f7]"
+                                    aria-label="Subir tarea"
+                                  >
+                                    [ ↑ ]
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleMoveOrder(group.docKey, task, 'down')}
+                                    className="border border-[#292e42] bg-[#16161e] px-2 py-1 text-[#a9b1d6] active:border-[#7aa2f7] active:text-[#7aa2f7]"
+                                    aria-label="Bajar tarea"
+                                  >
+                                    [ ↓ ]
+                                  </button>
+                                  {group.docKey === 'todo' && indentLevel === 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleMoveSection(
+                                          task,
+                                          isProximamenteSection(task.section)
+                                            ? hoySectionName
+                                            : proximamenteSectionName
+                                        )
+                                      }
+                                      className="border border-[#e0af68]/40 bg-[#e0af68]/10 px-2 py-1 text-[#e0af68] active:bg-[#e0af68]/20"
+                                    >
+                                      {isProximamenteSection(task.section)
+                                        ? '[ → Hoy ]'
+                                        : '[ → Próx ]'}
                                     </button>
                                   )}
                                 </div>

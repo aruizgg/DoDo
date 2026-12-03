@@ -41,23 +41,27 @@ type TaskRef struct {
 type OpKind string
 
 const (
-	OpToggle  OpKind = "toggle"
-	OpEdit    OpKind = "edit"
-	OpDelete  OpKind = "delete"
-	OpAdd     OpKind = "add"
-	OpIndent  OpKind = "indent"
-	OpOutdent OpKind = "outdent"
+	OpToggle      OpKind = "toggle"
+	OpEdit        OpKind = "edit"
+	OpDelete      OpKind = "delete"
+	OpAdd         OpKind = "add"
+	OpIndent      OpKind = "indent"
+	OpOutdent     OpKind = "outdent"
+	OpMoveOrder   OpKind = "move_order"
+	OpMoveSection OpKind = "move_section"
 )
 
 // Op represents an intent-based mutation that can be replayed cleanly on top of
 // a newer version of the file when a remote conflict (HTTP 409) occurs.
 type Op struct {
-	Kind    OpKind   `json:"kind"`
-	Target  TaskRef  `json:"target"`
-	After   *TaskRef `json:"after,omitempty"`
-	Done    bool     `json:"done,omitempty"`
-	NewText string   `json:"newText,omitempty"`
-	Indent  string   `json:"indent,omitempty"`
+	Kind       OpKind   `json:"kind"`
+	Target     TaskRef  `json:"target"`
+	After      *TaskRef `json:"after,omitempty"`
+	Done       bool     `json:"done,omitempty"`
+	NewText    string   `json:"newText,omitempty"`
+	Indent     string   `json:"indent,omitempty"`
+	Direction  string   `json:"direction,omitempty"`
+	NewSection string   `json:"newSection,omitempty"`
 }
 
 // Document is a lossless representation of a Markdown file.
@@ -280,21 +284,40 @@ func formatTaskLine(l Line) string {
 	return l.Indent + bullet + " [" + check + "] " + l.Text
 }
 
-func (d *Document) findInsertIndexAfter(parentIdx int) int {
-	parentIndent := len(strings.ReplaceAll(d.Lines[parentIdx].Indent, "\t", "  "))
-	insertAt := parentIdx + 1
-	for insertAt < len(d.Lines) {
-		l := d.Lines[insertAt]
+func indentWidth(indent string) int {
+	return len(strings.ReplaceAll(indent, "\t", "  "))
+}
+
+func setTaskDone(l *Line, done bool) {
+	l.Done = done
+	if done {
+		if l.CheckChar != "X" {
+			l.CheckChar = "x"
+		}
+	} else {
+		l.CheckChar = " "
+	}
+	l.Raw = formatTaskLine(*l)
+}
+
+func (d *Document) taskBlockEnd(startIdx int) int {
+	baseIndent := indentWidth(d.Lines[startIdx].Indent)
+	end := startIdx + 1
+	for end < len(d.Lines) {
+		l := d.Lines[end]
 		if l.Kind != LineTask {
 			break
 		}
-		ind := len(strings.ReplaceAll(l.Indent, "\t", "  "))
-		if ind <= parentIndent {
+		if indentWidth(l.Indent) <= baseIndent {
 			break
 		}
-		insertAt++
+		end++
 	}
-	return insertAt
+	return end
+}
+
+func (d *Document) findInsertIndexAfter(parentIdx int) int {
+	return d.taskBlockEnd(parentIdx)
 }
 
 // ApplyOps replays a list of atomic operations on the document.
@@ -304,15 +327,41 @@ func (d *Document) ApplyOps(ops []Op) {
 		case OpToggle:
 			idx := d.findTaskIndex(op.Target)
 			if idx >= 0 {
-				d.Lines[idx].Done = op.Done
-				if op.Done {
-					if d.Lines[idx].CheckChar != "X" {
-						d.Lines[idx].CheckChar = "x"
+				setTaskDone(&d.Lines[idx], op.Done)
+
+				// Propagate upward to ancestor parent tasks in the same section.
+				curIdx := idx
+				for {
+					curIndent := indentWidth(d.Lines[curIdx].Indent)
+					if curIndent == 0 {
+						break
 					}
-				} else {
-					d.Lines[idx].CheckChar = " "
+					parentIdx := -1
+					for p := curIdx - 1; p >= 0; p-- {
+						if d.Lines[p].Kind == LineHeading {
+							break
+						}
+						if d.Lines[p].Kind == LineTask && indentWidth(d.Lines[p].Indent) < curIndent {
+							parentIdx = p
+							break
+						}
+					}
+					if parentIdx < 0 {
+						break
+					}
+					blockEnd := d.taskBlockEnd(parentIdx)
+					if blockEnd > parentIdx+1 {
+						allDone := true
+						for j := parentIdx + 1; j < blockEnd; j++ {
+							if !d.Lines[j].Done {
+								allDone = false
+								break
+							}
+						}
+						setTaskDone(&d.Lines[parentIdx], allDone)
+					}
+					curIdx = parentIdx
 				}
-				d.Lines[idx].Raw = formatTaskLine(d.Lines[idx])
 			}
 
 		case OpEdit:
@@ -382,6 +431,91 @@ func (d *Document) ApplyOps(ops []Op) {
 			d.Lines = append(d.Lines, Line{})
 			copy(d.Lines[insertAt+1:], d.Lines[insertAt:])
 			d.Lines[insertAt] = newLine
+			d.reindex()
+
+		case OpMoveOrder:
+			idx := d.findTaskIndex(op.Target)
+			if idx < 0 {
+				continue
+			}
+			blockEnd := d.taskBlockEnd(idx)
+			targetIndent := indentWidth(d.Lines[idx].Indent)
+
+			switch op.Direction {
+			case "up":
+				prevIdx := -1
+				for i := idx - 1; i >= 0; i-- {
+					if d.Lines[i].Kind == LineHeading {
+						break
+					}
+					if d.Lines[i].Kind == LineTask {
+						w := indentWidth(d.Lines[i].Indent)
+						if w < targetIndent {
+							break
+						}
+						if w == targetIndent {
+							prevIdx = i
+							break
+						}
+					}
+				}
+				if prevIdx >= 0 {
+					first := append([]Line(nil), d.Lines[prevIdx:idx]...)
+					second := append([]Line(nil), d.Lines[idx:blockEnd]...)
+					copy(d.Lines[prevIdx:], second)
+					copy(d.Lines[prevIdx+len(second):], first)
+					d.reindex()
+				}
+
+			case "down":
+				if blockEnd < len(d.Lines) && d.Lines[blockEnd].Kind == LineTask && indentWidth(d.Lines[blockEnd].Indent) == targetIndent {
+					nextEnd := d.taskBlockEnd(blockEnd)
+					first := append([]Line(nil), d.Lines[idx:blockEnd]...)
+					second := append([]Line(nil), d.Lines[blockEnd:nextEnd]...)
+					copy(d.Lines[idx:], second)
+					copy(d.Lines[idx+len(second):], first)
+					d.reindex()
+				}
+			}
+
+		case OpMoveSection:
+			idx := d.findTaskIndex(op.Target)
+			if idx < 0 {
+				continue
+			}
+			blockEnd := d.taskBlockEnd(idx)
+			block := append([]Line(nil), d.Lines[idx:blockEnd]...)
+			d.Lines = append(d.Lines[:idx], d.Lines[blockEnd:]...)
+
+			targetSec := strings.TrimSpace(op.NewSection)
+			if targetSec != "" {
+				hasHeading := false
+				normTarget := normalizeKey(targetSec)
+				for _, l := range d.Lines {
+					if l.Kind == LineHeading && normalizeKey(l.HeadingText) == normTarget {
+						hasHeading = true
+						break
+					}
+				}
+				if !hasHeading {
+					if len(d.Lines) > 0 && strings.TrimSpace(d.Lines[len(d.Lines)-1].Raw) != "" {
+						d.Lines = append(d.Lines, Line{Raw: "", Kind: LineOther})
+					}
+					d.Lines = append(d.Lines, Line{
+						Raw:          "## " + targetSec,
+						Kind:         LineHeading,
+						HeadingLevel: 2,
+						HeadingText:  targetSec,
+					})
+				}
+			}
+
+			insertAt := d.findInsertIndex(op.NewSection)
+			newLines := make([]Line, 0, len(d.Lines)+len(block))
+			newLines = append(newLines, d.Lines[:insertAt]...)
+			newLines = append(newLines, block...)
+			newLines = append(newLines, d.Lines[insertAt:]...)
+			d.Lines = newLines
 			d.reindex()
 		}
 	}

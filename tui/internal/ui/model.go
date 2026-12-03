@@ -815,6 +815,96 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.cursor > 0 {
 			m.cursor--
 		}
+	case "K":
+		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
+			row := vis[m.cursor]
+			oldCursor := m.cursor
+			ref := row.item.Ref()
+			cmd := m.queueOp(row.key, markdown.Op{
+				Kind:      markdown.OpMoveOrder,
+				Target:    ref,
+				Direction: "up",
+			}, "", "")
+			newVis := m.visibleRows()
+			moved := false
+			for i, r := range newVis {
+				if r.key == row.key && r.item.Ref() == ref {
+					m.cursor = i
+					moved = true
+					break
+				}
+			}
+			if moved && m.cursor == oldCursor && oldCursor > 0 {
+				for i := oldCursor - 1; i >= 0; i-- {
+					if newVis[i].key == row.key && newVis[i].item.Section == ref.Section && newVis[i].item.Text == ref.Text {
+						m.cursor = i
+						break
+					}
+				}
+			}
+			m.clampCursor()
+			return m, cmd
+		}
+	case "J":
+		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
+			row := vis[m.cursor]
+			oldCursor := m.cursor
+			ref := row.item.Ref()
+			cmd := m.queueOp(row.key, markdown.Op{
+				Kind:      markdown.OpMoveOrder,
+				Target:    ref,
+				Direction: "down",
+			}, "", "")
+			newVis := m.visibleRows()
+			moved := false
+			for i, r := range newVis {
+				if r.key == row.key && r.item.Ref() == ref {
+					m.cursor = i
+					moved = true
+					break
+				}
+			}
+			if moved && m.cursor == oldCursor && oldCursor < len(newVis)-1 {
+				for i := oldCursor + 1; i < len(newVis); i++ {
+					if newVis[i].key == row.key && newVis[i].item.Section == ref.Section && newVis[i].item.Text == ref.Text {
+						m.cursor = i
+						break
+					}
+				}
+			}
+			m.clampCursor()
+			return m, cmd
+		}
+	case "m":
+		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
+			row := vis[m.cursor]
+			if row.key == docTodo && strings.TrimSpace(row.item.Indent) == "" {
+				var targetSec string
+				if markdown.IsProximamenteSection(row.item.Section) {
+					targetSec = "Hoy"
+					for _, sec := range m.docs[docTodo].doc.Sections() {
+						if !markdown.IsProximamenteSection(sec) {
+							targetSec = sec
+							break
+						}
+					}
+				} else {
+					targetSec = "Próximamente"
+					for _, sec := range m.docs[docTodo].doc.Sections() {
+						if markdown.IsProximamenteSection(sec) {
+							targetSec = sec
+							break
+						}
+					}
+				}
+				toast := fmt.Sprintf("→ movida a %s", targetSec)
+				return m, m.queueOp(docTodo, markdown.Op{
+					Kind:       markdown.OpMoveSection,
+					Target:     row.item.Ref(),
+					NewSection: targetSec,
+				}, "", toast)
+			}
+		}
 	case "g":
 		m.cursor = 0
 	case "G":
@@ -1438,7 +1528,7 @@ func (m Model) View() string {
 		b.WriteString(mutedStyle.Render("○ Listo") + "\n")
 	}
 
-	b.WriteString(mutedStyle.Render("1-6 vistas · j/k mover · space marcar · a añadir · s sub · z plegar · >/< indent · e editar · d borrar · q salir"))
+	b.WriteString(mutedStyle.Render("1-6 vistas · j/k nav · J/K orden · m mover · space marcar · a añadir · s sub · z plegar · >/< indent · e editar · d borrar · q salir"))
 	return "\n" + b.String() + "\n"
 }
 
