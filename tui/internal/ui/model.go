@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
@@ -26,6 +27,10 @@ const (
 	modeFilter
 	modeConfirmDelete
 	modeSetup
+	modeAddBaseTask
+	modeEditBaseTask
+	modeBaseTaskDetail
+	modeAddBaseSubtask
 )
 
 type recKind int
@@ -97,6 +102,7 @@ type tabID int
 
 const (
 	tabHoy tabID = iota
+	tabTareas
 	tabRutinas
 	tabRecurrentes
 	tabTodo
@@ -110,6 +116,7 @@ const (
 	docRoutines  docKey = "routines"
 	docRecurring docKey = "recurring"
 	docLog       docKey = "log"
+	docBaseTasks docKey = "basetasks"
 )
 
 type docState struct {
@@ -126,6 +133,7 @@ type visibleRow struct {
 	groupTitle  string
 	groupColor  lipgloss.Color
 	item        markdown.TaskItem
+	baseTask    *markdown.BaseTask
 	childTotal  int
 	childDone   int
 	isCollapsed bool
@@ -133,10 +141,14 @@ type visibleRow struct {
 }
 
 type fetchedAllMsg struct {
-	files  map[docKey]github.RemoteFile
-	silent bool
-	toast  string
-	err    error
+	files            map[docKey]github.RemoteFile
+	baseTasksUpdated map[string]markdown.BaseTask
+	baseTasksLive    map[string]bool
+	baseTasksETag    string
+	baseTasksChanged bool
+	silent           bool
+	toast            string
+	err              error
 }
 
 type syncedDocMsg struct {
@@ -185,6 +197,19 @@ type Model struct {
 	setupInputs []textinput.Model
 	setupFocus  int
 	setupErr    string
+
+	// Obsidian Bases tasks (Archivos/Tareas/*.md)
+	baseTasksDir  string
+	baseTasksETag string
+	baseTasks     map[string]markdown.BaseTask
+	btViewFilter  baseTaskViewFilter
+	btCatFilter   string
+	detailPath    string
+	detailCursor  int
+	btInputs      []textinput.Model
+	btFocus       int
+	btEditPath    string
+	btFormErr     string
 }
 
 var (
@@ -263,11 +288,13 @@ func NewModel(cfg config.Config) Model {
 	ti.Width = 64
 
 	m := Model{
-		cfg:       cfg,
-		tab:       tabHoy,
-		docs:      initDocs(cfg),
-		collapsed: make(map[string]bool),
-		input:     ti,
+		cfg:          cfg,
+		tab:          tabHoy,
+		docs:         initDocs(cfg),
+		collapsed:    make(map[string]bool),
+		input:        ti,
+		baseTasksDir: defaultBaseTasksDir,
+		baseTasks:    make(map[string]markdown.BaseTask),
 	}
 	m.initSetupInputs(cfg)
 
@@ -335,14 +362,24 @@ func (m Model) fetchAllCmd(silent bool) tea.Cmd {
 		docLog:       m.docs[docLog].path,
 	}
 	etags := map[docKey]string{}
+	dirETag := ""
 	if silent {
 		for k, d := range m.docs {
 			etags[k] = d.etag
 		}
+		dirETag = m.baseTasksETag
+	}
+	baseTasksDir := m.baseTasksDir
+	if baseTasksDir == "" {
+		baseTasksDir = defaultBaseTasksDir
+	}
+	existingSHAs := make(map[string]string, len(m.baseTasks))
+	for p, bt := range m.baseTasks {
+		existingSHAs[p] = bt.SHA
 	}
 
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 
 		out := make(map[docKey]github.RemoteFile)
@@ -400,7 +437,64 @@ func (m Model) fetchAllCmd(silent bool) tea.Cmd {
 			}
 		}
 
-		return fetchedAllMsg{files: out, silent: silent, toast: toast}
+		// Sync Obsidian Bases tasks in Archivos/Tareas/*.md using ListDirectory + SHA diffing
+		var btUpdated map[string]markdown.BaseTask
+		var btLive map[string]bool
+		var newDirETag string
+		btChanged := false
+
+		entries, etag, derr := client.ListDirectory(ctx, baseTasksDir, dirETag)
+		if derr == nil {
+			btChanged = true
+			newDirETag = etag
+			btLive = make(map[string]bool, len(entries))
+			toFetch := make([]github.DirEntry, 0)
+			for _, e := range entries {
+				if e.Type != "file" || !strings.HasSuffix(strings.ToLower(e.Name), ".md") {
+					continue
+				}
+				btLive[e.Path] = true
+				if existingSHAs[e.Path] != e.SHA {
+					toFetch = append(toFetch, e)
+				}
+			}
+			if len(toFetch) > 0 {
+				btUpdated = make(map[string]markdown.BaseTask, len(toFetch))
+				var mu sync.Mutex
+				var wg sync.WaitGroup
+				sem := make(chan struct{}, 6)
+				for _, entry := range toFetch {
+					wg.Add(1)
+					go func(ent github.DirEntry) {
+						defer wg.Done()
+						sem <- struct{}{}
+						defer func() { <-sem }()
+						f, ferr := client.FetchFile(ctx, ent.Path, "")
+						if ferr != nil {
+							return
+						}
+						parsed := markdown.ParseBaseTask(f.Path, f.SHA, f.Content)
+						mu.Lock()
+						btUpdated[f.Path] = parsed
+						mu.Unlock()
+					}(entry)
+				}
+				wg.Wait()
+			}
+		} else if errors.Is(derr, github.ErrNotFound) {
+			btChanged = true
+			btLive = map[string]bool{}
+		}
+
+		return fetchedAllMsg{
+			files:            out,
+			baseTasksUpdated: btUpdated,
+			baseTasksLive:    btLive,
+			baseTasksETag:    newDirETag,
+			baseTasksChanged: btChanged,
+			silent:           silent,
+			toast:            toast,
+		}
 	}
 }
 
@@ -527,8 +621,27 @@ func (m Model) visibleRows() []visibleRow {
 				})
 			}
 		}
+		for _, bt := range m.upcomingBaseTasks(today) {
+			btCopy := bt
+			rows = append(rows, visibleRow{
+				key:        docBaseTasks,
+				groupTitle: "ENTREGAS / HITOS (≤7d)",
+				groupColor: colorRed,
+				baseTask:   &btCopy,
+			})
+		}
 		appendTasks(docRoutines, m.docs[docRoutines].doc.Tasks(), colorCyan, "RUTINA DIARIA")
 		appendTasks(docTodo, m.docs[docTodo].doc.Tasks(), colorYellow, "TODO")
+	case tabTareas:
+		for _, bt := range m.filteredBaseTasks() {
+			btCopy := bt
+			rows = append(rows, visibleRow{
+				key:        docBaseTasks,
+				groupTitle: "TAREAS (" + m.btViewFilter.label() + ")",
+				groupColor: colorAccent,
+				baseTask:   &btCopy,
+			})
+		}
 	case tabRutinas:
 		appendTasks(docRoutines, m.docs[docRoutines].doc.Tasks(), colorCyan, "RUTINA DIARIA")
 	case tabRecurrentes:
@@ -624,6 +737,24 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				changed = true
 			}
 		}
+		if msg.baseTasksChanged {
+			if m.baseTasks == nil {
+				m.baseTasks = make(map[string]markdown.BaseTask)
+			}
+			for p := range m.baseTasks {
+				if !msg.baseTasksLive[p] {
+					delete(m.baseTasks, p)
+					changed = true
+				}
+			}
+			for p, bt := range msg.baseTasksUpdated {
+				m.baseTasks[p] = bt
+				changed = true
+			}
+			if msg.baseTasksETag != "" {
+				m.baseTasksETag = msg.baseTasksETag
+			}
+		}
 		if changed {
 			m.lastSynced = time.Now()
 			m.statusErr = ""
@@ -634,6 +765,28 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.clampCursor()
 		}
+		return m, nil
+
+	case syncedBaseTaskMsg:
+		m.syncing = false
+		if msg.err != nil {
+			m.statusErr = "Error al guardar tarea (pulsa r): " + msg.err.Error()
+			m.statusInfo = ""
+			return m, nil
+		}
+		if m.baseTasks == nil {
+			m.baseTasks = make(map[string]markdown.BaseTask)
+		}
+		m.baseTasks[msg.task.Path] = msg.task
+		m.baseTasksETag = ""
+		m.lastSynced = time.Now()
+		m.statusErr = ""
+		if msg.toast != "" {
+			m.statusInfo = msg.toast
+		} else {
+			m.statusInfo = "Sincronizado"
+		}
+		m.clampCursor()
 		return m, nil
 
 	case syncedDocMsg:
@@ -690,6 +843,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateSetup(msg)
 		case modeAddRecurring:
 			return m.updateAddRecurring(msg)
+		case modeAddBaseTask, modeEditBaseTask:
+			return m.updateBaseTaskForm(msg)
+		case modeBaseTaskDetail:
+			return m.updateBaseTaskDetail(msg)
+		case modeAddBaseSubtask:
+			return m.updateAddBaseSubtask(msg)
 		case modeAdd, modeEdit, modeFilter:
 			return m.updateInput(msg)
 		case modeConfirmDelete:
@@ -749,6 +908,8 @@ func (m Model) updateSetup(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.cfg = cfg
 		m.docs = initDocs(cfg)
+		m.baseTasks = make(map[string]markdown.BaseTask)
+		m.baseTasksETag = ""
 		m.client = github.NewClient(cfg)
 		m.mode = modeList
 		m.setupErr = ""
@@ -772,23 +933,54 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.tab = tabHoy
 		m.cursor = 0
 	case "2":
-		m.tab = tabRutinas
+		m.tab = tabTareas
 		m.cursor = 0
 	case "3":
-		m.tab = tabRecurrentes
+		m.tab = tabRutinas
 		m.cursor = 0
 	case "4":
-		m.tab = tabTodo
+		m.tab = tabRecurrentes
 		m.cursor = 0
 	case "5":
+		m.tab = tabTodo
+		m.cursor = 0
+	case "6":
 		m.tab = tabLog
 		m.cursor = 0
 	case "tab":
-		m.tab = (m.tab + 1) % 5
+		m.tab = (m.tab + 1) % 6
 		m.cursor = 0
 	case "shift+tab":
-		m.tab = (m.tab + 4) % 5
+		m.tab = (m.tab + 5) % 6
 		m.cursor = 0
+	case "v":
+		if m.tab == tabTareas {
+			m.btViewFilter = (m.btViewFilter + 1) % 3
+			m.cursor = 0
+			m.clampCursor()
+		}
+	case "f":
+		if m.tab == tabTareas {
+			cats := m.baseTaskCategories()
+			if len(cats) == 0 {
+				m.btCatFilter = ""
+			} else if m.btCatFilter == "" {
+				m.btCatFilter = cats[0]
+			} else {
+				next := ""
+				for i, c := range cats {
+					if strings.EqualFold(c, m.btCatFilter) {
+						if i+1 < len(cats) {
+							next = cats[i+1]
+						}
+						break
+					}
+				}
+				m.btCatFilter = next
+			}
+			m.cursor = 0
+			m.clampCursor()
+		}
 	case "j", "down":
 		if m.cursor < len(vis)-1 {
 			m.cursor++
@@ -798,7 +990,7 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.cursor--
 		}
 	case "K":
-		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
+		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) && vis[m.cursor].baseTask == nil {
 			row := vis[m.cursor]
 			oldCursor := m.cursor
 			ref := row.item.Ref()
@@ -828,7 +1020,7 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 	case "J":
-		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
+		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) && vis[m.cursor].baseTask == nil {
 			row := vis[m.cursor]
 			oldCursor := m.cursor
 			ref := row.item.Ref()
@@ -896,6 +1088,15 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case " ", "enter":
 		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
 			row := vis[m.cursor]
+			if row.baseTask != nil {
+				if msg.String() == "enter" && m.tab == tabTareas {
+					m.detailPath = row.baseTask.Path
+					m.detailCursor = 0
+					m.mode = modeBaseTaskDetail
+					return m, nil
+				}
+				return m, m.toggleBaseTaskEstado(*row.baseTask)
+			}
 			if row.key == docRecurring && !row.item.Done {
 				today := markdown.TodayISO()
 				cleanTitle := markdown.CleanTaskTitle(row.item.Text)
@@ -927,6 +1128,9 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.tab == tabLog {
 			return m, nil
 		}
+		if m.tab == tabTareas {
+			return m, m.openAddBaseTaskWizard()
+		}
 		m.addAfter = nil
 		switch m.tab {
 		case tabRutinas:
@@ -935,12 +1139,12 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.addDocKey = docRecurring
 		default:
 			m.addDocKey = docTodo
-			if len(vis) > 0 && m.cursor < len(vis) {
+			if len(vis) > 0 && m.cursor < len(vis) && vis[m.cursor].baseTask == nil {
 				m.addDocKey = vis[m.cursor].key
 			}
 		}
 		m.addSection = ""
-		if len(vis) > 0 && m.cursor < len(vis) && vis[m.cursor].key == m.addDocKey {
+		if len(vis) > 0 && m.cursor < len(vis) && vis[m.cursor].baseTask == nil && vis[m.cursor].key == m.addDocKey {
 			m.addSection = vis[m.cursor].item.Section
 		} else if secs := m.docs[m.addDocKey].doc.Sections(); len(secs) > 0 {
 			m.addSection = secs[0]
@@ -960,6 +1164,15 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "s":
 		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
 			row := vis[m.cursor]
+			if row.baseTask != nil {
+				m.detailPath = row.baseTask.Path
+				m.detailCursor = 0
+				m.input.SetValue("")
+				m.input.Placeholder = "Nueva subtarea en # Subtareas..."
+				m.input.Focus()
+				m.mode = modeAddBaseSubtask
+				return m, textinput.Blink
+			}
 			ref := row.item.Ref()
 			m.addDocKey = row.key
 			m.addSection = row.item.Section
@@ -974,13 +1187,19 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "z":
 		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
 			row := vis[m.cursor]
+			if row.baseTask != nil {
+				m.detailPath = row.baseTask.Path
+				m.detailCursor = 0
+				m.mode = modeBaseTaskDetail
+				return m, nil
+			}
 			if row.childTotal > 0 {
 				m.collapsed[row.collapseKey] = !m.collapsed[row.collapseKey]
 				m.clampCursor()
 			}
 		}
 	case ">", "]":
-		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
+		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) && vis[m.cursor].baseTask == nil {
 			row := vis[m.cursor]
 			return m, m.queueOp(row.key, markdown.Op{
 				Kind:   markdown.OpIndent,
@@ -988,7 +1207,7 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}, "", "")
 		}
 	case "<", "[":
-		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
+		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) && vis[m.cursor].baseTask == nil {
 			row := vis[m.cursor]
 			return m, m.queueOp(row.key, markdown.Op{
 				Kind:   markdown.OpOutdent,
@@ -998,6 +1217,9 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "e":
 		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
 			row := vis[m.cursor]
+			if row.baseTask != nil {
+				return m, m.openEditBaseTaskModal(*row.baseTask)
+			}
 			m.editDocKey = row.key
 			m.editTarget = row.item.Ref()
 			m.input.SetValue(row.item.Text)
@@ -1007,7 +1229,7 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, textinput.Blink
 		}
 	case "d":
-		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
+		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) && vis[m.cursor].baseTask == nil {
 			m.mode = modeConfirmDelete
 		}
 	case "/":
@@ -1334,6 +1556,9 @@ func (m Model) View() string {
 	if m.mode == modeSetup {
 		return m.viewSetup()
 	}
+	if m.mode == modeBaseTaskDetail || m.mode == modeAddBaseSubtask || (m.mode == modeEditBaseTask && m.detailPath != "" && m.detailPath == m.btEditPath) {
+		return m.viewBaseTaskDetail()
+	}
 
 	var b strings.Builder
 	today := markdown.TodayISO()
@@ -1342,7 +1567,11 @@ func (m Model) View() string {
 	visAll := m.visibleRows()
 	doneCount := 0
 	for _, r := range visAll {
-		if r.item.Done {
+		if r.baseTask != nil {
+			if r.baseTask.Estado {
+				doneCount++
+			}
+		} else if r.item.Done {
 			doneCount++
 		}
 	}
@@ -1359,10 +1588,11 @@ func (m Model) View() string {
 		label string
 	}{
 		{tabHoy, "1:HOY"},
-		{tabRutinas, "2:RUTINAS"},
-		{tabRecurrentes, "3:RECURRENTES"},
-		{tabTodo, "4:TODO"},
-		{tabLog, "5:LOG"},
+		{tabTareas, "2:TAREAS"},
+		{tabRutinas, "3:RUTINAS"},
+		{tabRecurrentes, "4:RECURRENTES"},
+		{tabTodo, "5:TODO"},
+		{tabLog, "6:LOG"},
 	}
 	var tabParts []string
 	for _, tl := range tabLabels {
@@ -1374,6 +1604,21 @@ func (m Model) View() string {
 	}
 	b.WriteString(strings.Join(tabParts, "   ") + "\n")
 	b.WriteString(mutedStyle.Render(strings.Repeat("─", 72)) + "\n")
+
+	if m.tab == tabTareas {
+		catLabel := m.btCatFilter
+		if catLabel == "" {
+			catLabel = "Todas"
+		}
+		subHdr := mutedStyle.Render("Vista [v]: ") +
+			lipgloss.NewStyle().Foreground(colorAccent).Bold(true).Render(m.btViewFilter.label()) +
+			mutedStyle.Render("   ·   Categoría [f]: ") +
+			lipgloss.NewStyle().Foreground(colorPurple).Bold(true).Render(catLabel)
+		if m.filterStr != "" {
+			subHdr += mutedStyle.Render("   ·   Buscar: ") + lipgloss.NewStyle().Foreground(colorYellow).Render(m.filterStr)
+		}
+		b.WriteString(subHdr + "\n")
+	}
 
 	if m.tab == tabLog {
 		lines := strings.Split(strings.ReplaceAll(m.docs[docLog].rawContent, "\r\n", "\n"), "\n")
@@ -1427,6 +1672,23 @@ func (m Model) View() string {
 				b.WriteString("\n" + secHeader + "\n")
 			}
 
+			if r.baseTask != nil {
+				bt := *r.baseTask
+				box := checkOpenStyle.Render("[ ]")
+				namePart := normalStyle.Render(bt.Name)
+				if bt.Estado {
+					box = checkDoneStyle.Render("[✓]")
+					namePart = doneStyle.Render(bt.Name)
+				}
+				if i == m.cursor {
+					raw := fmt.Sprintf("▶ %s %s", box, formatBaseTaskRowPlain(bt, today))
+					b.WriteString(selectedStyle.Render(raw) + "\n")
+				} else {
+					b.WriteString(fmt.Sprintf("  %s %s  %s\n", box, namePart, formatBaseTaskBadges(bt, today)))
+				}
+				continue
+			}
+
 			indentSpaces := len(strings.ReplaceAll(r.item.Indent, "\t", "  "))
 			treePrefix := ""
 			if indentSpaces >= 2 {
@@ -1477,6 +1739,8 @@ func (m Model) View() string {
 	switch m.mode {
 	case modeAddRecurring:
 		b.WriteString(m.viewAddRecurring() + "\n")
+	case modeAddBaseTask, modeEditBaseTask:
+		b.WriteString(m.viewBaseTaskForm() + "\n")
 	case modeAdd:
 		if m.addAfter != nil {
 			b.WriteString(titleStyle.Render(fmt.Sprintf("❯ Subtarea de [%s]: ", markdown.CleanTaskTitle(m.addAfter.Text))) + m.input.View() + "\n")
@@ -1504,7 +1768,11 @@ func (m Model) View() string {
 		b.WriteString(mutedStyle.Render("○ Listo") + "\n")
 	}
 
-	b.WriteString(mutedStyle.Render("1-5 vistas · j/k nav · J/K orden · m mover · space marcar · a añadir · s sub · z plegar · o ocultar · >/< indent · e editar · d borrar · q salir"))
+	if m.tab == tabTareas {
+		b.WriteString(mutedStyle.Render("1-6 vistas · j/k nav · v filtro vista · f categoría · space marcar · enter/z detalle · a nueva · e editar · / buscar · r sync · q salir"))
+	} else {
+		b.WriteString(mutedStyle.Render("1-6 vistas · j/k nav · J/K orden · m mover · space marcar · a añadir · s sub · z plegar/detalle · o ocultar · >/< indent · e editar · d borrar · q salir"))
+	}
 	return "\n" + b.String() + "\n"
 }
 

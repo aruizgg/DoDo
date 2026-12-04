@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { SettingsModal } from './components/SettingsModal';
 import { SwipeableRow } from './components/SwipeableRow';
+import { TareasView } from './components/TareasView';
 import {
   defaultRecurrenceDraft,
   draftToCompactRule,
@@ -20,7 +21,19 @@ import {
   type RecurrenceDraft,
 } from './components/RecurrencePicker';
 import {
+  createBaseTaskContent,
+  formatCountdown,
+  isUpcomingWithin7Days,
+  parseBaseTask,
+  sortBaseTasks,
+  updateBaseTaskFrontmatter,
+  type BaseTask,
+  type BaseTaskFrontmatterPatch,
+} from './lib/baseTasks';
+import {
   fetchFile,
+  GitHubConflictError,
+  listDirectory,
   prependLogEntry,
   syncFileOps,
   upsertFile,
@@ -43,12 +56,15 @@ import {
 import {
   emptyCache,
   isConfigValid,
+  loadBaseTasksCache,
   loadConfig,
   loadMultiCache,
   loadMultiQueue,
+  saveBaseTasksCache,
   saveConfig,
   saveMultiCache,
   saveMultiQueue,
+  type BaseTasksCache,
   type DocKey,
   type MultiCache,
   type MultiQueue,
@@ -56,8 +72,10 @@ import {
 import { parseTaskDisplay } from './lib/taskDisplay';
 
 type SyncState = 'idle' | 'syncing' | 'synced' | 'offline' | 'error';
-type ActiveTab = 'hoy' | 'proximamente' | 'rutinas' | 'recurrentes' | 'todo' | 'log';
+type ActiveTab = 'hoy' | 'proximamente' | 'tareas' | 'rutinas' | 'recurrentes' | 'todo' | 'log';
 type EditableDocKey = 'todo' | 'routines' | 'recurring';
+
+const BASE_TASKS_DIR = 'Archivos/Tareas';
 
 function isProximamenteSection(section: string): boolean {
   return (
@@ -95,6 +113,8 @@ export function App() {
 
   const [cache, setCache] = useState<MultiCache>(() => loadMultiCache());
   const [queues, setQueues] = useState<MultiQueue>(() => loadMultiQueue());
+  const [baseTasksCache, setBaseTasksCache] = useState<BaseTasksCache>(() => loadBaseTasksCache());
+  const [expandedBaseTaskPath, setExpandedBaseTaskPath] = useState<string | null>(null);
 
   const [syncState, setSyncState] = useState<SyncState>('idle');
   const [syncError, setSyncError] = useState<string>('');
@@ -141,8 +161,11 @@ export function App() {
 
   const cacheRef = useRef<MultiCache>(cache);
   const queuesRef = useRef<MultiQueue>(queues);
+  const baseTasksCacheRef = useRef<BaseTasksCache>(baseTasksCache);
+  const baseTasksDirEtagRef = useRef<string | undefined>(undefined);
   cacheRef.current = cache;
   queuesRef.current = queues;
+  baseTasksCacheRef.current = baseTasksCache;
 
   const paths = useMemo(
     () => ({
@@ -188,6 +211,67 @@ export function App() {
       saveMultiCache(next);
       return next;
     });
+  }, []);
+
+  const updateBaseTaskCacheEntry = useCallback((path: string, content: string, sha: string) => {
+    setBaseTasksCache((prev) => {
+      const next: BaseTasksCache = {
+        ...prev,
+        [path]: { content, sha },
+      };
+      saveBaseTasksCache(next);
+      return next;
+    });
+  }, []);
+
+  const syncBaseTasks = useCallback(async (activeCfg: GitHubConfig, useEtag: boolean) => {
+    const res = await listDirectory(
+      activeCfg,
+      BASE_TASKS_DIR,
+      useEtag ? baseTasksDirEtagRef.current : undefined
+    );
+    if (res.status === 'not_modified') return;
+    if (res.status === 'not_found') {
+      baseTasksDirEtagRef.current = undefined;
+      if (Object.keys(baseTasksCacheRef.current).length > 0) {
+        setBaseTasksCache({});
+        saveBaseTasksCache({});
+      }
+      return;
+    }
+
+    baseTasksDirEtagRef.current = res.etag;
+    const mdEntries = res.entries.filter(
+      (e) => e.type === 'file' && e.name.toLowerCase().endsWith('.md')
+    );
+    const current = baseTasksCacheRef.current;
+    const livePaths = new Set(mdEntries.map((e) => e.path));
+    const toFetch = mdEntries.filter((e) => !current[e.path] || current[e.path].sha !== e.sha);
+    const hasRemovals = Object.keys(current).some((p) => !livePaths.has(p));
+
+    if (toFetch.length === 0 && !hasRemovals) return;
+
+    const fetched = await Promise.all(
+      toFetch.map(async (entry) => {
+        const fileRes = await fetchFile(activeCfg, entry.path);
+        return { path: entry.path, fileRes };
+      })
+    );
+
+    const next: BaseTasksCache = {};
+    for (const entry of mdEntries) {
+      const existing = current[entry.path];
+      if (existing && existing.sha === entry.sha) {
+        next[entry.path] = existing;
+      }
+    }
+    for (const { path, fileRes } of fetched) {
+      if (fileRes.status === 'ok') {
+        next[path] = { content: fileRes.file.content, sha: fileRes.file.sha };
+      }
+    }
+    setBaseTasksCache(next);
+    saveBaseTasksCache(next);
   }, []);
 
   // Auto-reset `_Rutinas.md` once per new calendar day and log previous day's summary
@@ -293,14 +377,17 @@ export function App() {
           }
         }
 
-        // 2. Fetch latest versions of all 4 files in parallel
+        // 2. Fetch latest versions of all 4 files + Archivos/Tareas directory in parallel
         const allKeys: DocKey[] = ['todo', 'routines', 'recurring', 'log'];
-        const results = await Promise.all(
-          allKeys.map(async (key) => ({
-            key,
-            res: await fetchFile(activeCfg, paths[key]),
-          }))
-        );
+        const [results] = await Promise.all([
+          Promise.all(
+            allKeys.map(async (key) => ({
+              key,
+              res: await fetchFile(activeCfg, paths[key]),
+            }))
+          ),
+          syncBaseTasks(activeCfg, false),
+        ]);
 
         let routinesToCheck: { content: string; sha: string } | null = null;
         for (const { key, res } of results) {
@@ -328,7 +415,7 @@ export function App() {
         syncInFlightRef.current = false;
       }
     },
-    [cfg, checkDailyRoutineReset, paths, updateCacheEntry]
+    [cfg, checkDailyRoutineReset, paths, syncBaseTasks, updateCacheEntry]
   );
 
   useEffect(() => {
@@ -373,8 +460,8 @@ export function App() {
       bgPollingRef.current = true;
       try {
         const pollKeys: DocKey[] = ['todo', 'routines', 'recurring', 'log'];
-        await Promise.all(
-          pollKeys.map(async (key) => {
+        await Promise.all([
+          ...pollKeys.map(async (key) => {
             const res = await fetchFile(cfg, paths[key], etagsRef.current[key]);
             if (res.status === 'ok') {
               etagsRef.current[key] = res.file.etag;
@@ -385,8 +472,9 @@ export function App() {
                 }
               }
             }
-          })
-        );
+          }),
+          syncBaseTasks(cfg, true),
+        ]);
       } catch {
         // Silent background poll
       } finally {
@@ -403,7 +491,7 @@ export function App() {
       window.removeEventListener('offline', onOffline);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [cfg, checkDailyRoutineReset, flushAll, paths, updateCacheEntry]);
+  }, [cfg, checkDailyRoutineReset, flushAll, paths, syncBaseTasks, updateCacheEntry]);
 
   const enqueueOp = useCallback(
     (docKey: EditableDocKey, op: TaskOp) => {
@@ -721,6 +809,183 @@ export function App() {
 
   const today = todayIso();
 
+  const baseTasks = useMemo<BaseTask[]>(() => {
+    const parsed = Object.entries(baseTasksCache).map(([path, entry]) =>
+      parseBaseTask(path, entry.sha, entry.content)
+    );
+    return sortBaseTasks(parsed);
+  }, [baseTasksCache]);
+
+  const upcomingBaseTasks = useMemo<BaseTask[]>(() => {
+    const q = filter.trim().toLowerCase();
+    return baseTasks.filter((t) => {
+      if (!isUpcomingWithin7Days(t, today)) return false;
+      if (q) {
+        const hay = `${t.name} ${t.categoriaLabel} ${t.subcategoria}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [baseTasks, filter, today]);
+
+  const mutateBaseTaskFrontmatter = useCallback(
+    async (
+      task: BaseTask,
+      patch: BaseTaskFrontmatterPatch,
+      commitMsg: string,
+      toastMsg?: string
+    ) => {
+      const optimistic = updateBaseTaskFrontmatter(task.rawContent, patch);
+      updateBaseTaskCacheEntry(task.path, optimistic, task.sha);
+
+      if (!navigator.onLine || !isConfigValid(cfg)) {
+        setSyncState('offline');
+        return;
+      }
+
+      setSyncState('syncing');
+      setSyncError('');
+      try {
+        let curContent = task.rawContent;
+        let curSha = task.sha;
+        const maxAttempts = 4;
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          if (attempt > 0 || !curSha) {
+            const res = await fetchFile(cfg, task.path);
+            if (res.status === 'ok') {
+              curContent = res.file.content;
+              curSha = res.file.sha;
+            }
+          }
+          const nextContent = updateBaseTaskFrontmatter(curContent, patch);
+          try {
+            const newSha = await upsertFile(cfg, task.path, nextContent, curSha, commitMsg);
+            baseTasksDirEtagRef.current = undefined;
+            updateBaseTaskCacheEntry(task.path, nextContent, newSha);
+            setSyncState('synced');
+            if (toastMsg) showToast(toastMsg);
+            return;
+          } catch (err) {
+            if (err instanceof GitHubConflictError) continue;
+            throw err;
+          }
+        }
+        throw new Error(`No se pudo actualizar ${task.name} tras varios reintentos.`);
+      } catch (err) {
+        setSyncState(navigator.onLine ? 'error' : 'offline');
+        setSyncError(err instanceof Error ? err.message : 'Error al actualizar tarea');
+      }
+    },
+    [cfg, showToast, updateBaseTaskCacheEntry]
+  );
+
+  const handleToggleBaseTaskEstado = useCallback(
+    (task: BaseTask) => {
+      const nextEstado = !task.estado;
+      void mutateBaseTaskFrontmatter(
+        task,
+        { estado: nextEstado },
+        `todo(${task.name}.md): ${nextEstado ? 'complete' : 'reopen'}`,
+        nextEstado ? `✓ ${task.name} completada` : `○ ${task.name} reabierta`
+      );
+    },
+    [mutateBaseTaskFrontmatter]
+  );
+
+  const handleUpdateBaseTaskProps = useCallback(
+    (task: BaseTask, patch: BaseTaskFrontmatterPatch) => {
+      void mutateBaseTaskFrontmatter(
+        task,
+        patch,
+        `todo(${task.name}.md): update properties`,
+        `✓ ${task.name} actualizada`
+      );
+    },
+    [mutateBaseTaskFrontmatter]
+  );
+
+  const mutateBaseTaskSubtasks = useCallback(
+    async (task: BaseTask, ops: TaskOp[]) => {
+      const doc = MarkdownDocument.parse(task.rawContent);
+      doc.applyOps(ops);
+      const optimistic = doc.serialize();
+      updateBaseTaskCacheEntry(task.path, optimistic, task.sha);
+
+      if (!navigator.onLine || !isConfigValid(cfg)) {
+        setSyncState('offline');
+        return;
+      }
+
+      setSyncState('syncing');
+      setSyncError('');
+      try {
+        const updated = await syncFileOps(cfg, task.path, task.rawContent, task.sha, ops);
+        baseTasksDirEtagRef.current = undefined;
+        updateBaseTaskCacheEntry(task.path, updated.content, updated.sha);
+        setSyncState('synced');
+      } catch (err) {
+        setSyncState(navigator.onLine ? 'error' : 'offline');
+        setSyncError(err instanceof Error ? err.message : 'Error al actualizar subtarea');
+      }
+    },
+    [cfg, updateBaseTaskCacheEntry]
+  );
+
+  const handleToggleBaseSubtask = useCallback(
+    (task: BaseTask, subtask: TaskItem) => {
+      void mutateBaseTaskSubtasks(task, [
+        { kind: 'toggle', target: taskToRef(subtask), done: !subtask.done },
+      ]);
+    },
+    [mutateBaseTaskSubtasks]
+  );
+
+  const handleAddBaseSubtask = useCallback(
+    (task: BaseTask, text: string) => {
+      void mutateBaseTaskSubtasks(task, [
+        {
+          kind: 'add',
+          target: { section: 'Subtareas', text: '', occurrence: 0 },
+          newText: text,
+          done: false,
+        },
+      ]);
+    },
+    [mutateBaseTaskSubtasks]
+  );
+
+  const handleCreateBaseTask = useCallback(
+    async (opts: { name: string; fecha?: string; categoria?: string; subcategoria?: string }) => {
+      const path = `${BASE_TASKS_DIR}/${opts.name}.md`;
+      const content = createBaseTaskContent(opts);
+      if (!navigator.onLine || !isConfigValid(cfg)) {
+        setSyncState('offline');
+        setSyncError('Necesitas conexión para crear una nota nueva');
+        return;
+      }
+      setSyncState('syncing');
+      setSyncError('');
+      try {
+        const newSha = await upsertFile(
+          cfg,
+          path,
+          content,
+          '',
+          `todo(Tareas): create ${opts.name}.md`
+        );
+        baseTasksDirEtagRef.current = undefined;
+        updateBaseTaskCacheEntry(path, content, newSha);
+        setExpandedBaseTaskPath(path);
+        setSyncState('synced');
+        showToast(`✓ ${opts.name} creada`);
+      } catch (err) {
+        setSyncState(navigator.onLine ? 'error' : 'offline');
+        setSyncError(err instanceof Error ? err.message : 'Error al crear tarea');
+      }
+    },
+    [cfg, showToast, updateBaseTaskCacheEntry]
+  );
+
   // Build visible groups depending on active tab
   const displayGroups = useMemo<DisplayGroup[]>(() => {
     const groups: DisplayGroup[] = [];
@@ -808,6 +1073,16 @@ export function App() {
 
   // Metrics for header progress bar
   const { openCount, doneCount, progressPct } = useMemo(() => {
+    if (activeTab === 'tareas') {
+      const done = baseTasks.filter((t) => t.estado).length;
+      const total = baseTasks.length;
+      return {
+        openCount: total - done,
+        doneCount: done,
+        progressPct: total > 0 ? Math.round((done / total) * 100) : 0,
+      };
+    }
+
     if (activeTab === 'recurrentes') {
       const tasks = recurringDoc.tasks();
       const done = tasks.filter(
@@ -852,7 +1127,7 @@ export function App() {
       doneCount: done,
       progressPct: total > 0 ? Math.round((done / total) * 100) : 0,
     };
-  }, [activeTab, pendingRecurringUndo, recurringDoc, routinesDoc, today, todoDoc]);
+  }, [activeTab, baseTasks, pendingRecurringUndo, recurringDoc, routinesDoc, today, todoDoc]);
 
   const totalQueued = queues.todo.length + queues.routines.length + queues.recurring.length;
 
@@ -868,7 +1143,10 @@ export function App() {
     setCfg(nextCfg);
     setShowSettings(false);
     setCache(emptyCache());
+    setBaseTasksCache({});
+    saveBaseTasksCache({});
     etagsRef.current = { todo: undefined, routines: undefined, recurring: undefined, log: undefined };
+    baseTasksDirEtagRef.current = undefined;
     void flushAll(nextCfg);
   };
 
@@ -884,6 +1162,7 @@ export function App() {
   const tabs: { id: ActiveTab; label: string }[] = [
     { id: 'hoy', label: 'hoy' },
     { id: 'proximamente', label: 'próximamente' },
+    { id: 'tareas', label: 'tareas' },
     { id: 'rutinas', label: 'rutinas' },
     { id: 'recurrentes', label: 'recurrentes' },
     { id: 'todo', label: 'todo' },
@@ -943,15 +1222,17 @@ export function App() {
             <span className={`h-2 w-2 shrink-0 ${syncDotColor}`} />
             <span className="text-xs font-bold text-[#7aa2f7]">❯</span>
             <h1 className="truncate text-sm font-semibold tracking-tight text-[#c0caf5]">
-              {activeTab === 'rutinas'
-                ? '_Rutinas.md'
-                : activeTab === 'recurrentes'
-                  ? '_Recurrentes.md'
-                  : activeTab === 'log'
-                    ? '_Log.md'
-                    : activeTab === 'proximamente'
-                      ? 'Próximamente'
-                      : cfg.path || '_ToDo.md'}
+              {activeTab === 'tareas'
+                ? 'Archivos/Tareas/'
+                : activeTab === 'rutinas'
+                  ? '_Rutinas.md'
+                  : activeTab === 'recurrentes'
+                    ? '_Recurrentes.md'
+                    : activeTab === 'log'
+                      ? '_Log.md'
+                      : activeTab === 'proximamente'
+                        ? 'Próximamente'
+                        : cfg.path || '_ToDo.md'}
             </h1>
             {totalQueued > 0 && (
               <span className="border border-[#e0af68]/50 bg-[#e0af68]/10 px-1.5 py-0.5 text-[10px] text-[#e0af68]">
@@ -1169,7 +1450,22 @@ export function App() {
               </ul>
             )}
           </section>
-        ) : displayGroups.length === 0 ? (
+        ) : activeTab === 'tareas' ? (
+          <TareasView
+            tasks={baseTasks}
+            today={today}
+            searchFilter={filter}
+            expandedPath={expandedBaseTaskPath}
+            onExpandedPathChange={setExpandedBaseTaskPath}
+            onToggleEstado={handleToggleBaseTaskEstado}
+            onToggleSubtask={handleToggleBaseSubtask}
+            onAddSubtask={handleAddBaseSubtask}
+            onUpdateProperties={handleUpdateBaseTaskProps}
+            onCreateTask={handleCreateBaseTask}
+            isSyncing={syncState === 'syncing'}
+          />
+        ) : displayGroups.length === 0 &&
+          !(activeTab === 'hoy' && upcomingBaseTasks.length > 0) ? (
           <div className="mt-10 border border-dashed border-[#292e42] p-6 text-center text-xs text-[#565f89]">
             {syncState === 'syncing'
               ? '↻ sincronizando con github...'
@@ -1183,6 +1479,86 @@ export function App() {
           </div>
         ) : (
           <div className="space-y-4">
+            {activeTab === 'hoy' && upcomingBaseTasks.length > 0 && (
+              <section className="border border-[#292e42] bg-[#131520]">
+                <div className="flex items-center justify-between border-b border-[#292e42] bg-[#161826] px-3 py-1.5">
+                  <span className="text-[11px] font-semibold tracking-wider text-[#f7768e] uppercase">
+                    # ENTREGAS / HITOS (≤7d)
+                  </span>
+                  <span className="text-[10px] text-[#565f89]">
+                    {upcomingBaseTasks.length}
+                  </span>
+                </div>
+                <ul className="divide-y divide-[#1f2335]">
+                  {upcomingBaseTasks.map((bt) => {
+                    const countdown = formatCountdown(bt.fechaDate, today);
+                    const catPill = [bt.categoriaLabel, bt.subcategoria]
+                      .filter(Boolean)
+                      .join(' · ');
+                    const subTotal = bt.subtasks.length;
+                    const subDone = bt.subtasks.filter((s) => s.done).length;
+                    return (
+                      <li
+                        key={bt.path}
+                        className="flex items-start gap-2 px-3 py-2.5 transition-colors active:bg-[#1f2335]"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => handleToggleBaseTaskEstado(bt)}
+                          aria-label={bt.estado ? 'Reabrir entrega' : 'Completar entrega'}
+                          className={`-ml-1 shrink-0 px-1 py-0.5 text-sm font-bold tracking-tight transition ${
+                            bt.estado ? 'text-[#9ece6a]' : 'text-[#f7768e]'
+                          }`}
+                        >
+                          {bt.estado ? '[✓]' : '[ ]'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setExpandedBaseTaskPath(bt.path);
+                            setActiveTab('tareas');
+                          }}
+                          className="min-w-0 flex-1 py-0.5 text-left"
+                        >
+                          <div className="text-[13px] leading-snug font-medium break-words text-[#c0caf5]">
+                            {bt.name}
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
+                            {countdown && (
+                              <span
+                                className={`border px-1.5 py-0.5 ${
+                                  countdown.tone === 'overdue'
+                                    ? 'border-[#f7768e]/50 bg-[#f7768e]/10 text-[#f7768e]'
+                                    : 'border-[#e0af68]/50 bg-[#e0af68]/10 text-[#e0af68]'
+                                }`}
+                              >
+                                {countdown.label}
+                              </span>
+                            )}
+                            {catPill && (
+                              <span
+                                className={`border px-1.5 py-0.5 ${
+                                  bt.isMuia
+                                    ? 'border-[#bb9af7]/40 bg-[#bb9af7]/10 text-[#bb9af7]'
+                                    : 'border-[#7dcfff]/40 bg-[#7dcfff]/10 text-[#7dcfff]'
+                                }`}
+                              >
+                                {catPill}
+                              </span>
+                            )}
+                            {subTotal > 0 && (
+                              <span className="border border-[#292e42] bg-[#16161e] px-1.5 py-0.5 text-[#a9b1d6]">
+                                {subDone}/{subTotal}
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+            )}
             {displayGroups.map((group) => {
               const groupPending = group.items.filter((i) => !i.done).length;
               return (
@@ -1538,8 +1914,8 @@ export function App() {
         )}
       </main>
 
-      {/* Bottom Neovim-style Quick-Add Prompt (hidden on Log tab) */}
-      {activeTab !== 'log' && (
+      {/* Bottom Neovim-style Quick-Add Prompt (hidden on Log & Tareas tabs) */}
+      {activeTab !== 'log' && activeTab !== 'tareas' && (
         <form
           onSubmit={handleAdd}
           className="safe-bottom fixed inset-x-0 bottom-0 z-20 mx-auto max-w-xl border-t border-[#292e42] bg-[#0f111a]/95 px-3 pt-2 backdrop-blur-sm"

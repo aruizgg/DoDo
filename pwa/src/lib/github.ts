@@ -15,8 +15,20 @@ export interface RemoteFile {
   etag?: string;
 }
 
+export interface DirEntry {
+  name: string;
+  path: string;
+  sha: string;
+  type: string;
+}
+
 export type FetchResult =
   | { status: 'ok'; file: RemoteFile }
+  | { status: 'not_modified' }
+  | { status: 'not_found' };
+
+export type ListDirResult =
+  | { status: 'ok'; entries: DirEntry[]; etag?: string }
   | { status: 'not_modified' }
   | { status: 'not_found' };
 
@@ -106,6 +118,60 @@ export async function fetchFile(
       path: data.path,
       etag: resp.headers.get('etag') || undefined,
     },
+  };
+}
+
+export async function listDirectory(
+  cfg: GitHubConfig,
+  dirPath: string,
+  etag?: string
+): Promise<ListDirResult> {
+  const url = `${contentsUrl(cfg, dirPath)}?ref=${encodeURIComponent(cfg.branch || 'main')}`;
+  const reqHeaders = headers(cfg);
+  if (etag) {
+    reqHeaders['If-None-Match'] = etag;
+  }
+
+  const resp = await fetch(url, {
+    method: 'GET',
+    headers: reqHeaders,
+    cache: 'no-store',
+  });
+
+  if (resp.status === 304) {
+    return { status: 'not_modified' };
+  }
+  if (resp.status === 404) {
+    return { status: 'not_found' };
+  }
+  if (!resp.ok) {
+    throw new Error(`Error al listar ${dirPath} (${resp.status}): ${await parseError(resp)}`);
+  }
+
+  const data = (await resp.json()) as unknown;
+  const entries: DirEntry[] = Array.isArray(data)
+    ? data
+        .filter(
+          (item): item is DirEntry =>
+            typeof item === 'object' &&
+            item !== null &&
+            typeof (item as DirEntry).name === 'string' &&
+            typeof (item as DirEntry).path === 'string' &&
+            typeof (item as DirEntry).sha === 'string' &&
+            typeof (item as DirEntry).type === 'string'
+        )
+        .map((item) => ({
+          name: item.name,
+          path: item.path,
+          sha: item.sha,
+          type: item.type,
+        }))
+    : [];
+
+  return {
+    status: 'ok',
+    entries,
+    etag: resp.headers.get('etag') || undefined,
   };
 }
 

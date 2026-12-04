@@ -31,6 +31,14 @@ type RemoteFile struct {
 	ETag    string
 }
 
+// DirEntry represents a single entry returned by the GitHub Contents API for a directory.
+type DirEntry struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+	SHA  string `json:"sha"`
+	Type string `json:"type"`
+}
+
 // Client talks directly to the GitHub Contents API using a Fine-Grained PAT.
 type Client struct {
 	cfg        config.Config
@@ -140,6 +148,52 @@ func (c *Client) FetchFile(ctx context.Context, filePath, etag string) (RemoteFi
 		Path:    parsed.Path,
 		ETag:    resp.Header.Get("ETag"),
 	}, nil
+}
+
+// ListDirectory lists entries in a repository directory using optional conditional GET (If-None-Match).
+// Returns ErrNotModified on HTTP 304 and ErrNotFound on HTTP 404.
+func (c *Client) ListDirectory(ctx context.Context, dirPath, etag string) ([]DirEntry, string, error) {
+	reqURL := c.contentsURLFor(dirPath)
+	if c.cfg.Branch != "" {
+		reqURL += "?ref=" + url.QueryEscape(c.cfg.Branch)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	c.setHeaders(req)
+	if etag != "" {
+		req.Header.Set("If-None-Match", etag)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotModified {
+		return nil, "", ErrNotModified
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, "", err
+	}
+
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, "", ErrNotFound
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, "", fmt.Errorf("github GET dir %s (%d): %s", dirPath, resp.StatusCode, extractErrorMessage(body))
+	}
+
+	var entries []DirEntry
+	if err := json.Unmarshal(body, &entries); err != nil {
+		return nil, "", fmt.Errorf("decode directory listing %s: %w", dirPath, err)
+	}
+	return entries, resp.Header.Get("ETag"), nil
 }
 
 // UpsertFile creates (if sha == "") or updates a file using optimistic locking.

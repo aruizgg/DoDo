@@ -6,6 +6,9 @@ export type DocKey = 'todo' | 'routines' | 'recurring' | 'log';
 const CONFIG_KEY = 'obsidian_todo_config_v1';
 const MULTI_CACHE_KEY = 'obsidian_todo_multicache_v2';
 const MULTI_QUEUE_KEY = 'obsidian_todo_multiqueue_v2';
+const BASE_TASKS_CACHE_KEY = 'obsidian_todo_basetasks_v1';
+
+export type BaseTasksCache = Record<string, { content: string; sha: string }>;
 
 export interface CachedDoc {
   content: string;
@@ -94,4 +97,20 @@ export function loadMultiQueue(): MultiQueue {
 
 export function saveMultiQueue(queue: MultiQueue): void {
   localStorage.setItem(MULTI_QUEUE_KEY, JSON.stringify(queue));
+}
+
+export function loadBaseTasksCache(): BaseTasksCache {
+  try {
+    const raw = localStorage.getItem(BASE_TASKS_CACHE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object') return {};
+    return parsed as BaseTasksCache;
+  } catch {
+    return {};
+  }
+}
+
+export function saveBaseTasksCache(cache: BaseTasksCache): void {
+  localStorage.setItem(BASE_TASKS_CACHE_KEY, JSON.stringify(cache));
 }
