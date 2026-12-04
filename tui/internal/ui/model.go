@@ -97,7 +97,6 @@ type tabID int
 
 const (
 	tabHoy tabID = iota
-	tabProximamente
 	tabRutinas
 	tabRecurrentes
 	tabTodo
@@ -529,21 +528,7 @@ func (m Model) visibleRows() []visibleRow {
 			}
 		}
 		appendTasks(docRoutines, m.docs[docRoutines].doc.Tasks(), colorCyan, "RUTINA DIARIA")
-		todoToday := make([]markdown.TaskItem, 0)
-		for _, t := range m.docs[docTodo].doc.Tasks() {
-			if !markdown.IsProximamenteSection(t.Section) {
-				todoToday = append(todoToday, t)
-			}
-		}
-		appendTasks(docTodo, todoToday, colorYellow, "TODO")
-	case tabProximamente:
-		proxItems := make([]markdown.TaskItem, 0)
-		for _, t := range m.docs[docTodo].doc.Tasks() {
-			if markdown.IsProximamenteSection(t.Section) {
-				proxItems = append(proxItems, t)
-			}
-		}
-		appendTasks(docTodo, proxItems, colorYellow, "PRÓXIMAMENTE")
+		appendTasks(docTodo, m.docs[docTodo].doc.Tasks(), colorYellow, "TODO")
 	case tabRutinas:
 		appendTasks(docRoutines, m.docs[docRoutines].doc.Tasks(), colorCyan, "RUTINA DIARIA")
 	case tabRecurrentes:
@@ -787,25 +772,22 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.tab = tabHoy
 		m.cursor = 0
 	case "2":
-		m.tab = tabProximamente
-		m.cursor = 0
-	case "3":
 		m.tab = tabRutinas
 		m.cursor = 0
-	case "4":
+	case "3":
 		m.tab = tabRecurrentes
 		m.cursor = 0
-	case "5":
+	case "4":
 		m.tab = tabTodo
 		m.cursor = 0
-	case "6":
+	case "5":
 		m.tab = tabLog
 		m.cursor = 0
 	case "tab":
-		m.tab = (m.tab + 1) % 6
+		m.tab = (m.tab + 1) % 5
 		m.cursor = 0
 	case "shift+tab":
-		m.tab = (m.tab + 5) % 6
+		m.tab = (m.tab + 4) % 5
 		m.cursor = 0
 	case "j", "down":
 		if m.cursor < len(vis)-1 {
@@ -947,8 +929,6 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.addAfter = nil
 		switch m.tab {
-		case tabProximamente:
-			m.addDocKey = docTodo
 		case tabRutinas:
 			m.addDocKey = docRoutines
 		case tabRecurrentes:
@@ -960,15 +940,7 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.addSection = ""
-		if m.tab == tabProximamente {
-			m.addSection = "Próximamente"
-			for _, sec := range m.docs[docTodo].doc.Sections() {
-				if markdown.IsProximamenteSection(sec) {
-					m.addSection = sec
-					break
-				}
-			}
-		} else if len(vis) > 0 && m.cursor < len(vis) && vis[m.cursor].key == m.addDocKey {
+		if len(vis) > 0 && m.cursor < len(vis) && vis[m.cursor].key == m.addDocKey {
 			m.addSection = vis[m.cursor].item.Section
 		} else if secs := m.docs[m.addDocKey].doc.Sections(); len(secs) > 0 {
 			m.addSection = secs[0]
@@ -1387,11 +1359,10 @@ func (m Model) View() string {
 		label string
 	}{
 		{tabHoy, "1:HOY"},
-		{tabProximamente, "2:PRÓX"},
-		{tabRutinas, "3:RUTINAS"},
-		{tabRecurrentes, "4:RECURRENTES"},
-		{tabTodo, "5:TODO"},
-		{tabLog, "6:LOG"},
+		{tabRutinas, "2:RUTINAS"},
+		{tabRecurrentes, "3:RECURRENTES"},
+		{tabTodo, "4:TODO"},
+		{tabLog, "5:LOG"},
 	}
 	var tabParts []string
 	for _, tl := range tabLabels {
@@ -1533,7 +1504,7 @@ func (m Model) View() string {
 		b.WriteString(mutedStyle.Render("○ Listo") + "\n")
 	}
 
-	b.WriteString(mutedStyle.Render("1-6 vistas · j/k nav · J/K orden · m mover · space marcar · a añadir · s sub · z plegar · o ocultar · >/< indent · e editar · d borrar · q salir"))
+	b.WriteString(mutedStyle.Render("1-5 vistas · j/k nav · J/K orden · m mover · space marcar · a añadir · s sub · z plegar · o ocultar · >/< indent · e editar · d borrar · q salir"))
 	return "\n" + b.String() + "\n"
 }
 
