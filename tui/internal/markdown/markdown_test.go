@@ -103,6 +103,17 @@ func TestSubtaskAddIndentOutdent(t *testing.T) {
 	}
 }
 
+func TestDeleteParentRemovesSubtasks(t *testing.T) {
+	src := "## Hoy\n- [ ] Suples\n  - [ ] Mañana\n    - [ ] Vitamina D\n  - [ ] Noche\n- [ ] Queda\n"
+	doc := Parse(src)
+	tasks := doc.Tasks()
+	doc.ApplyOps([]Op{{Kind: OpDelete, Target: tasks[0].Ref()}})
+	want := "## Hoy\n- [ ] Queda\n"
+	if got := doc.Serialize(); got != want {
+		t.Fatalf("delete parent mismatch:\n--- got ---\n%s\n--- want ---\n%s", got, want)
+	}
+}
+
 func TestSmartParentSubtaskAutoToggle(t *testing.T) {
 	src := strings.Join([]string{
 		"## Hoy",

@@ -400,7 +400,8 @@ func (d *Document) ApplyOps(ops []Op) {
 		case OpDelete:
 			idx := d.findTaskIndex(op.Target)
 			if idx >= 0 {
-				d.Lines = append(d.Lines[:idx], d.Lines[idx+1:]...)
+				blockEnd := d.taskBlockEnd(idx)
+				d.Lines = append(d.Lines[:idx], d.Lines[blockEnd:]...)
 				d.reindex()
 			}
 

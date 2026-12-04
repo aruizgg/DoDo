@@ -448,7 +448,8 @@ export class MarkdownDocument {
       } else if (op.kind === 'delete') {
         const idx = this.findTaskIndex(op.target);
         if (idx >= 0) {
-          this.lines.splice(idx, 1);
+          const blockEnd = this.getTaskBlockEnd(idx);
+          this.lines.splice(idx, blockEnd - idx);
           this.reindex();
         }
       } else if (op.kind === 'add') {

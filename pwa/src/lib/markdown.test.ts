@@ -67,6 +67,14 @@ describe('MarkdownDocument lossless parser & conflict-free merge', () => {
     );
   });
 
+  it('deletes a parent task together with all its nested subtasks', () => {
+    const src = '## Hoy\n- [ ] Suples\n  - [ ] Mañana\n    - [ ] Vitamina D\n  - [ ] Noche\n- [ ] Queda\n';
+    const doc = MarkdownDocument.parse(src);
+    const tasks = doc.tasks();
+    doc.applyOps([{ kind: 'delete', target: taskToRef(tasks[0]) }]);
+    expect(doc.serialize()).toBe('## Hoy\n- [ ] Queda\n');
+  });
+
   it('auto-completes parent when all subtasks are done and unchecks when one is unchecked', () => {
     const src = [
       '## Hoy',
