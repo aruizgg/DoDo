@@ -20,6 +20,7 @@ interface TareasViewProps {
   onToggleSubtask: (task: BaseTask, subtask: TaskItem) => void;
   onAddSubtask: (task: BaseTask, text: string) => void;
   onUpdateProperties: (task: BaseTask, patch: BaseTaskFrontmatterPatch) => void;
+  onSendToHoy: (task: BaseTask) => void;
   onCreateTask: (opts: {
     name: string;
     fecha?: string;
@@ -35,6 +36,7 @@ interface TaskDetailPanelProps {
   onToggleSubtask: (task: BaseTask, subtask: TaskItem) => void;
   onAddSubtask: (task: BaseTask, text: string) => void;
   onUpdateProperties: (task: BaseTask, patch: BaseTaskFrontmatterPatch) => void;
+  onSendToHoy: (task: BaseTask) => void;
 }
 
 function TaskDetailPanel({
@@ -43,6 +45,7 @@ function TaskDetailPanel({
   onToggleSubtask,
   onAddSubtask,
   onUpdateProperties,
+  onSendToHoy,
 }: TaskDetailPanelProps) {
   const [newSubtask, setNewSubtask] = useState('');
   const [fechaDraft, setFechaDraft] = useState(task.fechaDate);
@@ -199,8 +202,14 @@ function TaskDetailPanel({
             />
           </label>
         </div>
-        <div className="flex items-center justify-between pt-0.5">
-          <span className="truncate text-[10px] text-[#414868]">{task.path}</span>
+        <div className="flex items-center justify-between gap-2 pt-0.5">
+          <button
+            type="button"
+            onClick={() => onSendToHoy(task)}
+            className="border border-[#ff9e64]/50 bg-[#ff9e64]/10 px-2.5 py-1 text-[11px] font-semibold text-[#ff9e64] transition active:bg-[#ff9e64] active:text-[#0f111a]"
+          >
+            [ → Hoy ]
+          </button>
           <button
             type="submit"
             disabled={!hasPropChanges}
@@ -224,6 +233,7 @@ export function TareasView({
   onToggleSubtask,
   onAddSubtask,
   onUpdateProperties,
+  onSendToHoy,
   onCreateTask,
   isSyncing,
 }: TareasViewProps) {
@@ -558,6 +568,7 @@ export function TareasView({
                       onToggleSubtask={onToggleSubtask}
                       onAddSubtask={onAddSubtask}
                       onUpdateProperties={onUpdateProperties}
+                      onSendToHoy={onSendToHoy}
                     />
                   )}
                 </li>

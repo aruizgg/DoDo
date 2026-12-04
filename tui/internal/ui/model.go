@@ -218,6 +218,7 @@ var (
 	colorPurple  = lipgloss.Color("#bb9af7")
 	colorGreen   = lipgloss.Color("#9ece6a")
 	colorYellow  = lipgloss.Color("#e0af68")
+	colorOrange  = lipgloss.Color("#ff9e64")
 	colorRed     = lipgloss.Color("#f7768e")
 	colorMuted   = lipgloss.Color("#565f89")
 	colorBorder  = lipgloss.Color("#292e42")
@@ -1184,7 +1185,7 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.mode = modeAdd
 			return m, textinput.Blink
 		}
-	case "z":
+	case "z", "n":
 		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
 			row := vis[m.cursor]
 			if row.baseTask != nil {
@@ -1193,7 +1194,15 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.mode = modeBaseTaskDetail
 				return m, nil
 			}
-			if row.childTotal > 0 {
+			if row.key == docTodo {
+				if linked := m.findLinkedBaseTask(row.item.Text); linked != nil {
+					m.detailPath = linked.Path
+					m.detailCursor = 0
+					m.mode = modeBaseTaskDetail
+					return m, nil
+				}
+			}
+			if msg.String() == "z" && row.childTotal > 0 {
 				m.collapsed[row.collapseKey] = !m.collapsed[row.collapseKey]
 				m.clampCursor()
 			}
@@ -1715,9 +1724,26 @@ func (m Model) View() string {
 				foldBadge = " " + lipgloss.NewStyle().Foreground(colorCyan).Render(fmt.Sprintf("[%s %d/%d]", arrow, r.childDone, r.childTotal))
 			}
 
+			var linkedBT *markdown.BaseTask
+			if r.key == docTodo {
+				linkedBT = m.findLinkedBaseTask(r.item.Text)
+			}
+
 			content := formatTaskDisplay(r.item.Text, r.item.Done, today)
+			linkedBadge := ""
+			if linkedBT != nil {
+				if !r.item.Done {
+					content = lipgloss.NewStyle().Foreground(colorOrange).Bold(true).Render("◆ " + markdown.CleanTaskTitle(r.item.Text))
+				}
+				linkedBadge = " " + lipgloss.NewStyle().Foreground(colorOrange).Render("[z nota]")
+			}
+
 			if i == m.cursor {
-				raw := fmt.Sprintf("▶ %s%s %s", strings.Repeat(" ", indentSpaces), box, markdown.CleanTaskTitle(r.item.Text))
+				titleTxt := markdown.CleanTaskTitle(r.item.Text)
+				if linkedBT != nil {
+					titleTxt = "◆ " + titleTxt + " [z nota]"
+				}
+				raw := fmt.Sprintf("▶ %s%s %s", strings.Repeat(" ", indentSpaces), box, titleTxt)
 				if r.childTotal > 0 {
 					arrow := "▾"
 					if r.isCollapsed {
@@ -1727,7 +1753,7 @@ func (m Model) View() string {
 				}
 				b.WriteString(selectedStyle.Render(raw) + "\n")
 			} else {
-				b.WriteString(fmt.Sprintf("  %s%s %s%s\n", treePrefix, box, content, foldBadge))
+				b.WriteString(fmt.Sprintf("  %s%s %s%s%s\n", treePrefix, box, content, linkedBadge, foldBadge))
 			}
 		}
 	}

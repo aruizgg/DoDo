@@ -508,6 +508,28 @@ func (m Model) updateAddBaseSubtask(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
+func (m Model) findLinkedBaseTask(taskText string) *markdown.BaseTask {
+	clean := strings.TrimSpace(markdown.CleanTaskTitle(taskText))
+	// Strip optional Obsidian wikilink [[Name]] or [[Name|Alias]]
+	if strings.HasPrefix(clean, "[[") && strings.HasSuffix(clean, "]]") {
+		inner := clean[2 : len(clean)-2]
+		if idx := strings.Index(inner, "|"); idx >= 0 {
+			inner = inner[:idx]
+		}
+		clean = strings.TrimSpace(inner)
+	}
+	if clean == "" {
+		return nil
+	}
+	for _, bt := range m.baseTasks {
+		if strings.EqualFold(bt.Name, clean) {
+			cp := bt
+			return &cp
+		}
+	}
+	return nil
+}
+
 func (m *Model) sendBaseTaskToToday(bt markdown.BaseTask) tea.Cmd {
 	hoySec := "Hoy"
 	for _, sec := range m.docs[docTodo].doc.Sections() {

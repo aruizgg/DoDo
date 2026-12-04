@@ -1199,6 +1199,49 @@ export function App() {
     setPullDistance(damped);
   };
 
+  const findLinkedBaseTask = useCallback(
+    (rawText: string): BaseTask | undefined => {
+      let clean = parseTaskDisplay(rawText, false)
+        .segments.map((s) => s.text)
+        .join('')
+        .trim();
+      if (clean.startsWith('[[') && clean.endsWith(']]')) {
+        clean = clean.slice(2, -2).split('|')[0].trim();
+      }
+      if (!clean) return undefined;
+      const lower = clean.toLowerCase();
+      return baseTasks.find((bt) => bt.name.toLowerCase() === lower);
+    },
+    [baseTasks]
+  );
+
+  const handleSendBaseTaskToHoy = useCallback(
+    (bt: BaseTask) => {
+      const want = bt.name.trim().toLowerCase();
+      const exists = todoDoc.tasks().some(
+        (t) =>
+          t.section.toLowerCase() === hoySectionName.toLowerCase() &&
+          parseTaskDisplay(t.text, false)
+            .segments.map((s) => s.text)
+            .join('')
+            .trim()
+            .toLowerCase() === want
+      );
+      if (exists) {
+        showToast(`Ya está en ${hoySectionName}: ${bt.name}`);
+        return;
+      }
+      enqueueOp('todo', {
+        kind: 'add',
+        target: { section: hoySectionName, text: '', occurrence: 0 },
+        newText: bt.name,
+        done: false,
+      });
+      showToast(`→ "${bt.name}" añadida a ${hoySectionName}`);
+    },
+    [enqueueOp, hoySectionName, showToast, todoDoc]
+  );
+
   const handlePullEnd = () => {
     if (pullDistance >= PULL_THRESHOLD) {
       void flushAll();
@@ -1461,6 +1504,7 @@ export function App() {
             onToggleSubtask={handleToggleBaseSubtask}
             onAddSubtask={handleAddBaseSubtask}
             onUpdateProperties={handleUpdateBaseTaskProps}
+            onSendToHoy={handleSendBaseTaskToHoy}
             onCreateTask={handleCreateBaseTask}
             isSyncing={syncState === 'syncing'}
           />
@@ -1622,6 +1666,8 @@ export function App() {
 
                         const isTodoTopLevel = group.docKey === 'todo' && indentLevel === 0;
                         const inProx = isProximamenteSection(task.section);
+                        const linkedBaseTask =
+                          group.docKey === 'todo' ? findLinkedBaseTask(task.text) : undefined;
 
                         return (
                           <SwipeableRow
@@ -1819,9 +1865,16 @@ export function App() {
                                 >
                                   <div
                                     className={`text-[13px] leading-snug break-words ${
-                                      task.done ? 'text-[#565f89] line-through' : 'text-[#c0caf5]'
+                                      task.done
+                                        ? 'text-[#565f89] line-through'
+                                        : linkedBaseTask
+                                          ? 'font-bold text-[#ff9e64]'
+                                          : 'text-[#c0caf5]'
                                     }`}
                                   >
+                                    {linkedBaseTask && !task.done && (
+                                      <span className="mr-1.5 text-[#ff9e64]">◆</span>
+                                    )}
                                     {display.segments.map((seg, i) =>
                                       seg.bold ? (
                                         <strong
@@ -1878,6 +1931,20 @@ export function App() {
                                     </div>
                                   )}
                                 </button>
+
+                                {linkedBaseTask && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setExpandedBaseTaskPath(linkedBaseTask.path);
+                                      setActiveTab('tareas');
+                                    }}
+                                    className="shrink-0 border border-[#ff9e64]/50 bg-[#ff9e64]/10 px-1.5 py-0.5 text-[10px] font-semibold text-[#ff9e64] active:bg-[#ff9e64] active:text-[#0f111a]"
+                                    aria-label="Abrir nota de tarea"
+                                  >
+                                    ◆ nota
+                                  </button>
+                                )}
 
                                 {childTotal > 0 && (
                                   <button
