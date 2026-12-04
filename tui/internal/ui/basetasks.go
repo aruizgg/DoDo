@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -456,10 +457,96 @@ func (m Model) updateBaseTaskDetail(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.toggleBaseTaskEstado(bt)
 	case "t":
 		return m, m.sendBaseTaskToToday(bt)
+	case "n":
+		ta := textarea.New()
+		ta.SetValue(bt.NotesBody)
+		w := 76
+		if m.width > 12 {
+			w = m.width - 8
+			if w > 96 {
+				w = 96
+			}
+		}
+		ta.SetWidth(w)
+		ta.SetHeight(10)
+		ta.Placeholder = "Escribe tus notas aquí..."
+		ta.Focus()
+		m.notesArea = ta
+		m.mode = modeEditBaseNotes
+		return m, textarea.Blink
 	case "e":
 		return m, m.openEditBaseTaskModal(bt)
 	}
 	return m, nil
+}
+
+func (m Model) syncBaseTaskNotesCmd(filePath, newNotes, commitMsg, toast string) tea.Cmd {
+	client := m.client
+	existing := m.baseTasks[filePath]
+	baseContent := existing.RawContent
+	baseSHA := existing.SHA
+
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		currentContent := baseContent
+		currentSHA := baseSHA
+		const maxAttempts = 4
+		for attempt := 0; attempt < maxAttempts; attempt++ {
+			if attempt > 0 || currentSHA == "" {
+				latest, err := client.FetchFile(ctx, filePath, "")
+				if err != nil {
+					return syncedBaseTaskMsg{err: err}
+				}
+				currentContent = latest.Content
+				currentSHA = latest.SHA
+			}
+			nextContent := markdown.UpdateBaseTaskNotes(currentContent, newNotes)
+			newSHA, err := client.UpsertFile(ctx, filePath, nextContent, currentSHA, commitMsg)
+			if err == nil {
+				return syncedBaseTaskMsg{
+					task:  markdown.ParseBaseTask(filePath, newSHA, nextContent),
+					toast: toast,
+				}
+			}
+			if errors.Is(err, github.ErrConflict) {
+				continue
+			}
+			return syncedBaseTaskMsg{err: err}
+		}
+		return syncedBaseTaskMsg{err: fmt.Errorf("failed to save notes for %s", filePath)}
+	}
+}
+
+func (m Model) updateEditBaseNotes(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.notesArea.Blur()
+		m.mode = modeBaseTaskDetail
+		return m, nil
+	case "ctrl+s":
+		val := m.notesArea.Value()
+		m.notesArea.Blur()
+		m.mode = modeBaseTaskDetail
+		bt, ok := m.baseTasks[m.detailPath]
+		if !ok {
+			m.mode = modeList
+			return m, nil
+		}
+		nextRaw := markdown.UpdateBaseTaskNotes(bt.RawContent, val)
+		m.baseTasks[bt.Path] = markdown.ParseBaseTask(bt.Path, bt.SHA, nextRaw)
+		if m.client != nil {
+			m.syncing = true
+			m.statusErr = ""
+			m.statusInfo = "Guardando notas..."
+			return m, m.syncBaseTaskNotesCmd(bt.Path, val, fmt.Sprintf("todo(Tareas): edit notes in %s", bt.Name), "✓ Notas guardadas")
+		}
+		return m, nil
+	}
+	var cmd tea.Cmd
+	m.notesArea, cmd = m.notesArea.Update(msg)
+	return m, cmd
 }
 
 func (m Model) updateAddBaseSubtask(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -847,8 +934,10 @@ func (m Model) viewBaseTaskDetail() string {
 
 	// # NOTAS
 	b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(colorCyan).Render("# NOTAS") + "\n")
-	if strings.TrimSpace(bt.NotesBody) == "" {
-		b.WriteString("  " + mutedStyle.Render("— sin notas —") + "\n")
+	if m.mode == modeEditBaseNotes {
+		b.WriteString(boxStyle.Render(m.notesArea.View()+"\n\n"+mutedStyle.Render("Ctrl+S guardar notas · Esc cancelar")) + "\n")
+	} else if strings.TrimSpace(bt.NotesBody) == "" {
+		b.WriteString("  " + mutedStyle.Render("— sin notas — pulsa 'n' para editar") + "\n")
 	} else {
 		noteLines := strings.Split(bt.NotesBody, "\n")
 		maxNoteLines := 14
@@ -901,6 +990,6 @@ func (m Model) viewBaseTaskDetail() string {
 		b.WriteString(okStyle.Render("● "+m.statusInfo+" "+m.lastSynced.Format("15:04:05")) + "\n")
 	}
 
-	b.WriteString(mutedStyle.Render("j/k subtareas · space marcar subtarea · s añadir subtarea · x marcar tarea · t →Hoy · e editar · esc volver"))
+	b.WriteString(mutedStyle.Render("j/k subtareas · space marcar sub · s +sub · n editar nota · x marcar · t →Hoy · e props · esc volver"))
 	return "\n" + b.String() + "\n"
 }

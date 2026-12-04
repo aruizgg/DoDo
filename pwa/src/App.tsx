@@ -27,6 +27,7 @@ import {
   parseBaseTask,
   sortBaseTasks,
   updateBaseTaskFrontmatter,
+  updateBaseTaskNotes,
   type BaseTask,
   type BaseTaskFrontmatterPatch,
 } from './lib/baseTasks';
@@ -1215,6 +1216,18 @@ export function App() {
     [baseTasks]
   );
 
+  const handleUpdateBaseTaskNotes = useCallback(
+    (task: BaseTask, newNotes: string) => {
+      void persistBaseTaskUpdate(
+        task,
+        (raw) => updateBaseTaskNotes(raw, newNotes),
+        `todo(Tareas): edit notes in ${task.name}`,
+        `✓ Notas guardadas en ${task.name}`
+      );
+    },
+    [persistBaseTaskUpdate]
+  );
+
   const handleSendBaseTaskToHoy = useCallback(
     (bt: BaseTask) => {
       const want = bt.name.trim().toLowerCase();
@@ -1504,6 +1517,7 @@ export function App() {
             onToggleSubtask={handleToggleBaseSubtask}
             onAddSubtask={handleAddBaseSubtask}
             onUpdateProperties={handleUpdateBaseTaskProps}
+            onUpdateNotes={handleUpdateBaseTaskNotes}
             onSendToHoy={handleSendBaseTaskToHoy}
             onCreateTask={handleCreateBaseTask}
             isSyncing={syncState === 'syncing'}

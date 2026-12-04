@@ -20,6 +20,7 @@ interface TareasViewProps {
   onToggleSubtask: (task: BaseTask, subtask: TaskItem) => void;
   onAddSubtask: (task: BaseTask, text: string) => void;
   onUpdateProperties: (task: BaseTask, patch: BaseTaskFrontmatterPatch) => void;
+  onUpdateNotes: (task: BaseTask, newNotes: string) => void;
   onSendToHoy: (task: BaseTask) => void;
   onCreateTask: (opts: {
     name: string;
@@ -36,6 +37,7 @@ interface TaskDetailPanelProps {
   onToggleSubtask: (task: BaseTask, subtask: TaskItem) => void;
   onAddSubtask: (task: BaseTask, text: string) => void;
   onUpdateProperties: (task: BaseTask, patch: BaseTaskFrontmatterPatch) => void;
+  onUpdateNotes: (task: BaseTask, newNotes: string) => void;
   onSendToHoy: (task: BaseTask) => void;
 }
 
@@ -45,9 +47,12 @@ function TaskDetailPanel({
   onToggleSubtask,
   onAddSubtask,
   onUpdateProperties,
+  onUpdateNotes,
   onSendToHoy,
 }: TaskDetailPanelProps) {
   const [newSubtask, setNewSubtask] = useState('');
+  const [editingNotes, setEditingNotes] = useState(false);
+  const [notesDraft, setNotesDraft] = useState(task.notesBody);
   const [fechaDraft, setFechaDraft] = useState(task.fechaDate);
   const [catDraft, setCatDraft] = useState(task.categoriaRaw);
   const [subcatDraft, setSubcatDraft] = useState(task.subcategoria);
@@ -82,17 +87,66 @@ function TaskDetailPanel({
 
   return (
     <div className="space-y-3 border-t border-[#1f2335] bg-[#0f111a]/70 px-3 py-3 text-xs">
-      {/* # Notas viewer */}
-      {task.notesBody && (
-        <div>
-          <div className="mb-1 text-[10px] font-semibold tracking-wider text-[#7aa2f7] uppercase">
-            # Notas
+      {/* # Notas viewer / editor */}
+      <div>
+        <div className="mb-1 flex items-center justify-between text-[10px] font-semibold tracking-wider text-[#7aa2f7] uppercase">
+          <span># Notas</span>
+          {!editingNotes && (
+            <button
+              type="button"
+              onClick={() => {
+                setNotesDraft(task.notesBody);
+                setEditingNotes(true);
+              }}
+              className="border border-[#7aa2f7]/40 bg-[#7aa2f7]/10 px-2 py-0.5 text-[10px] font-medium text-[#7aa2f7] normal-case active:bg-[#7aa2f7] active:text-[#0f111a]"
+            >
+              [ editar nota ]
+            </button>
+          )}
+        </div>
+        {editingNotes ? (
+          <div className="space-y-1.5">
+            <textarea
+              value={notesDraft}
+              onChange={(e) => setNotesDraft(e.target.value)}
+              rows={6}
+              autoFocus
+              placeholder="Escribe tus notas en Markdown..."
+              className="w-full border border-[#7aa2f7] bg-[#16161e] p-2.5 font-mono text-[11px] leading-relaxed text-[#c0caf5] placeholder-[#414868] focus:outline-none"
+            />
+            <div className="flex justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingNotes(false);
+                  setNotesDraft(task.notesBody);
+                }}
+                className="border border-[#292e42] px-2.5 py-1 text-[10px] text-[#787c99]"
+              >
+                [ cancelar ]
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onUpdateNotes(task, notesDraft);
+                  setEditingNotes(false);
+                }}
+                className="border border-[#9ece6a] bg-[#9ece6a]/15 px-2.5 py-1 text-[10px] font-semibold text-[#9ece6a] active:bg-[#9ece6a] active:text-[#0f111a]"
+              >
+                [ guardar nota ]
+              </button>
+            </div>
           </div>
+        ) : task.notesBody ? (
           <pre className="max-h-60 overflow-auto border border-[#292e42] bg-[#16161e] p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words text-[#a9b1d6]">
             {task.notesBody}
           </pre>
-        </div>
-      )}
+        ) : (
+          <div className="border border-dashed border-[#292e42] px-2.5 py-2 text-[11px] text-[#565f89]">
+            — sin notas —
+          </div>
+        )}
+      </div>
 
       {/* # Subtareas interactive checklist */}
       <div>
@@ -233,6 +287,7 @@ export function TareasView({
   onToggleSubtask,
   onAddSubtask,
   onUpdateProperties,
+  onUpdateNotes,
   onSendToHoy,
   onCreateTask,
   isSyncing,
@@ -568,6 +623,7 @@ export function TareasView({
                       onToggleSubtask={onToggleSubtask}
                       onAddSubtask={onAddSubtask}
                       onUpdateProperties={onUpdateProperties}
+                      onUpdateNotes={onUpdateNotes}
                       onSendToHoy={onSendToHoy}
                     />
                   )}

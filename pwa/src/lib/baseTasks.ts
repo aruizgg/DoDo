@@ -257,6 +257,32 @@ export function updateBaseTaskFrontmatter(
   return `${fmBlock}${lineEnding}${afterFrontmatter}`;
 }
 
+export function updateBaseTaskNotes(rawContent: string, newNotes: string): string {
+  const { hasFrontmatter, lineEnding, fmLines, afterFrontmatter } = splitFrontmatter(rawContent);
+  const fmPrefix = hasFrontmatter
+    ? `---${lineEnding}${fmLines.join(lineEnding)}${lineEnding}---${lineEnding}`
+    : '';
+
+  const afterLines = afterFrontmatter.replace(/\r\n/g, '\n').split('\n');
+  const subIdx = afterLines.findIndex((l) => /^#{1,6}\s+subtareas\s*$/i.test(l.trim()));
+  const subtareasTail = subIdx >= 0 ? afterLines.slice(subIdx).join(lineEnding) : '';
+
+  const trimmed = newNotes.replace(/\r\n/g, '\n').trim();
+  let notesBlock: string;
+  if (!trimmed) {
+    notesBlock = `# Notas${lineEnding}`;
+  } else if (trimmed.startsWith('#')) {
+    notesBlock = `${trimmed.replace(/\n/g, lineEnding)}${lineEnding}`;
+  } else {
+    notesBlock = `# Notas${lineEnding}${lineEnding}${trimmed.replace(/\n/g, lineEnding)}${lineEnding}`;
+  }
+
+  if (subtareasTail) {
+    return `${fmPrefix}${notesBlock}${lineEnding}${subtareasTail}`;
+  }
+  return `${fmPrefix}${notesBlock}${lineEnding}# Subtareas${lineEnding}`;
+}
+
 export function createBaseTaskContent(opts: {
   fecha?: string;
   categoria?: string;

@@ -323,6 +323,50 @@ func UpdateBaseTaskFrontmatter(rawContent string, patch BaseTaskPatch) string {
 	return "---" + lineEnding + strings.Join(fmLines, lineEnding) + lineEnding + "---" + closingSep + afterFM
 }
 
+// UpdateBaseTaskNotes replaces the # Notas body while preserving YAML frontmatter
+// and the # Subtareas section byte-for-byte.
+func UpdateBaseTaskNotes(rawContent, newNotes string) string {
+	hasFM, fmBody, afterFM, lineEnding := splitFrontmatter(rawContent)
+
+	fmPrefix := ""
+	if hasFM {
+		if fmBody != "" {
+			fmPrefix = "---" + lineEnding + fmBody + lineEnding + "---" + lineEnding
+		} else {
+			fmPrefix = "---" + lineEnding + "---" + lineEnding
+		}
+	}
+
+	subtareasTail := ""
+	normAfter := strings.ReplaceAll(afterFM, "\r\n", "\n")
+	lines := strings.Split(normAfter, "\n")
+	subIdx := -1
+	for i, l := range lines {
+		if subtareasHeadingRe.MatchString(strings.TrimSpace(l)) {
+			subIdx = i
+			break
+		}
+	}
+	if subIdx >= 0 {
+		subtareasTail = strings.Join(lines[subIdx:], lineEnding)
+	}
+
+	trimmedNotes := strings.TrimSpace(strings.ReplaceAll(newNotes, "\r\n", "\n"))
+	var notesBlock string
+	if trimmedNotes == "" {
+		notesBlock = "# Notas" + lineEnding
+	} else if strings.HasPrefix(trimmedNotes, "#") {
+		notesBlock = strings.ReplaceAll(trimmedNotes, "\n", lineEnding) + lineEnding
+	} else {
+		notesBlock = "# Notas" + lineEnding + lineEnding + strings.ReplaceAll(trimmedNotes, "\n", lineEnding) + lineEnding
+	}
+
+	if subtareasTail != "" {
+		return fmPrefix + notesBlock + lineEnding + subtareasTail
+	}
+	return fmPrefix + notesBlock + lineEnding + "# Subtareas" + lineEnding
+}
+
 // CreateBaseTaskContent generates the exact Obsidian Bases task note template.
 func CreateBaseTaskContent(fecha, categoria, subcategoria string) string {
 	formatLine := func(key, val string) string {

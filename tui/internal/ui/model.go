@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -30,6 +31,7 @@ const (
 	modeAddBaseTask
 	modeEditBaseTask
 	modeBaseTaskDetail
+	modeEditBaseNotes
 	modeAddBaseSubtask
 )
 
@@ -210,6 +212,7 @@ type Model struct {
 	btFocus       int
 	btEditPath    string
 	btFormErr     string
+	notesArea     textarea.Model
 }
 
 var (
@@ -848,6 +851,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateBaseTaskForm(msg)
 		case modeBaseTaskDetail:
 			return m.updateBaseTaskDetail(msg)
+		case modeEditBaseNotes:
+			return m.updateEditBaseNotes(msg)
 		case modeAddBaseSubtask:
 			return m.updateAddBaseSubtask(msg)
 		case modeAdd, modeEdit, modeFilter:
@@ -1572,7 +1577,7 @@ func (m Model) View() string {
 	if m.mode == modeSetup {
 		return m.viewSetup()
 	}
-	if m.mode == modeBaseTaskDetail || m.mode == modeAddBaseSubtask || (m.mode == modeEditBaseTask && m.detailPath != "" && m.detailPath == m.btEditPath) {
+	if m.mode == modeBaseTaskDetail || m.mode == modeAddBaseSubtask || m.mode == modeEditBaseNotes || (m.mode == modeEditBaseTask && m.detailPath != "" && m.detailPath == m.btEditPath) {
 		return m.viewBaseTaskDetail()
 	}
 
