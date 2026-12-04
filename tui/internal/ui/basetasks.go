@@ -454,6 +454,8 @@ func (m Model) updateBaseTaskDetail(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, textinput.Blink
 	case "x":
 		return m, m.toggleBaseTaskEstado(bt)
+	case "t":
+		return m, m.sendBaseTaskToToday(bt)
 	case "e":
 		return m, m.openEditBaseTaskModal(bt)
 	}
@@ -504,6 +506,200 @@ func (m Model) updateAddBaseSubtask(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
 	return m, cmd
+}
+
+func (m *Model) sendBaseTaskToToday(bt markdown.BaseTask) tea.Cmd {
+	hoySec := "Hoy"
+	for _, sec := range m.docs[docTodo].doc.Sections() {
+		if !markdown.IsProximamenteSection(sec) {
+			hoySec = sec
+			break
+		}
+	}
+
+	// Avoid duplicating if an identical task already exists in Hoy
+	wantName := strings.ToLower(strings.TrimSpace(bt.Name))
+	for _, existing := range m.docs[docTodo].doc.Tasks() {
+		if strings.EqualFold(existing.Section, hoySec) &&
+			strings.ToLower(strings.TrimSpace(markdown.CleanTaskTitle(existing.Text))) == wantName {
+			m.statusInfo = fmt.Sprintf("Ya está en %s: %s", hoySec, bt.Name)
+			return nil
+		}
+	}
+
+	toast := fmt.Sprintf("→ %q añadida a %s", bt.Name, hoySec)
+	return m.queueOp(docTodo, markdown.Op{
+		Kind:    markdown.OpAdd,
+		Target:  markdown.TaskRef{Section: hoySec},
+		NewText: bt.Name,
+		Done:    false,
+	}, "", toast)
+}
+
+type baseTaskColWidths struct {
+	name int
+	date int
+	cat  int
+	sub  int
+	cnt  int
+}
+
+func computeBaseTaskCols(termWidth int) baseTaskColWidths {
+	w := termWidth
+	if w <= 0 {
+		w = 104
+	}
+	cols := baseTaskColWidths{
+		name: 30,
+		date: 12,
+		cat:  14,
+		sub:  20,
+		cnt:  7,
+	}
+	// Prefix "  [ ] " is 6 + 4 gaps of 2 spaces = 14
+	fixed := 14 + cols.date + cols.cat + cols.cnt
+	avail := w - fixed - 2
+	if avail < 28 {
+		cols.name = 18
+		cols.sub = 10
+		return cols
+	}
+	cols.name = (avail * 60) / 100
+	cols.sub = avail - cols.name
+	if cols.name > 42 {
+		cols.name = 42
+	}
+	if cols.sub > 28 {
+		cols.sub = 28
+	}
+	return cols
+}
+
+func padCell(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) > width {
+		if width <= 1 {
+			return string(runes[:width])
+		}
+		return string(runes[:width-1]) + "…"
+	}
+	if len(runes) < width {
+		return s + strings.Repeat(" ", width-len(runes))
+	}
+	return s
+}
+
+func renderBaseTaskTableHeader(termWidth int) string {
+	cols := computeBaseTaskCols(termWidth)
+	hdr := "      " +
+		padCell("TAREA", cols.name) + "  " +
+		padCell("FECHA", cols.date) + "  " +
+		padCell("CATEGORÍA", cols.cat) + "  " +
+		padCell("SUBCATEGORÍA", cols.sub) + "  " +
+		padCell("SUB", cols.cnt)
+	sep := "      " +
+		strings.Repeat("─", cols.name) + "  " +
+		strings.Repeat("─", cols.date) + "  " +
+		strings.Repeat("─", cols.cat) + "  " +
+		strings.Repeat("─", cols.sub) + "  " +
+		strings.Repeat("─", cols.cnt)
+	return mutedStyle.Render(hdr) + "\n" + lipgloss.NewStyle().Foreground(colorBorder).Render(sep)
+}
+
+func renderBaseTaskTableRow(bt markdown.BaseTask, today string, termWidth int, selected bool) string {
+	cols := computeBaseTaskCols(termWidth)
+
+	dateStr := "—"
+	dateCol := colorMuted
+	dateBold := false
+	if bt.FechaDate != "" {
+		dateStr = markdown.FormatCountdown(bt.FechaDate, today)
+		days, ok := markdown.DaysUntilDate(bt.FechaDate, today)
+		dateCol = colorAccent
+		if !bt.Estado && ok {
+			if days < 0 {
+				dateCol = colorRed
+				dateBold = true
+			} else if days == 0 {
+				dateCol = colorYellow
+				dateBold = true
+			} else if days <= 7 {
+				dateCol = colorCyan
+			}
+		} else if bt.Estado {
+			dateCol = colorMuted
+		}
+	}
+
+	catStr := "—"
+	catCol := colorMuted
+	if bt.CategoriaLabel != "" {
+		catStr = "[" + bt.CategoriaLabel + "]"
+		if !bt.Estado {
+			if bt.IsMuia {
+				catCol = colorPurple
+			} else {
+				catCol = colorAccent
+			}
+		}
+	}
+
+	subStr := "—"
+	if bt.Subcategoria != "" {
+		subStr = bt.Subcategoria
+	}
+
+	cntStr := "—"
+	cntCol := colorMuted
+	if len(bt.Subtasks) > 0 {
+		done := 0
+		for _, s := range bt.Subtasks {
+			if s.Done {
+				done++
+			}
+		}
+		cntStr = fmt.Sprintf("[%d/%d]", done, len(bt.Subtasks))
+		if !bt.Estado {
+			cntCol = colorCyan
+		}
+	}
+
+	nameCell := padCell(bt.Name, cols.name)
+	dateCell := padCell(dateStr, cols.date)
+	catCell := padCell(catStr, cols.cat)
+	subCell := padCell(subStr, cols.sub)
+	cntCell := padCell(cntStr, cols.cnt)
+
+	if selected {
+		boxPlain := "[ ]"
+		if bt.Estado {
+			boxPlain = "[✓]"
+		}
+		line := fmt.Sprintf("▶ %s %s  %s  %s  %s  %s", boxPlain, nameCell, dateCell, catCell, subCell, cntCell)
+		return selectedStyle.Render(line)
+	}
+
+	box := checkOpenStyle.Render("[ ]")
+	nameStyled := normalStyle.Render(nameCell)
+	if bt.Estado {
+		box = checkDoneStyle.Render("[✓]")
+		nameStyled = doneStyle.Render(nameCell)
+	}
+	dateSt := lipgloss.NewStyle().Foreground(dateCol)
+	if dateBold {
+		dateSt = dateSt.Bold(true)
+	}
+	return fmt.Sprintf("  %s %s  %s  %s  %s  %s",
+		box,
+		nameStyled,
+		dateSt.Render(dateCell),
+		lipgloss.NewStyle().Foreground(catCol).Render(catCell),
+		mutedStyle.Render(subCell),
+		lipgloss.NewStyle().Foreground(cntCol).Render(cntCell),
+	)
 }
 
 func formatBaseTaskBadges(bt markdown.BaseTask, today string) string {
@@ -683,6 +879,6 @@ func (m Model) viewBaseTaskDetail() string {
 		b.WriteString(okStyle.Render("● "+m.statusInfo+" "+m.lastSynced.Format("15:04:05")) + "\n")
 	}
 
-	b.WriteString(mutedStyle.Render("j/k subtareas · space marcar subtarea · s añadir subtarea · x marcar tarea · e editar · esc volver"))
+	b.WriteString(mutedStyle.Render("j/k subtareas · space marcar subtarea · s añadir subtarea · x marcar tarea · t →Hoy · e editar · esc volver"))
 	return "\n" + b.String() + "\n"
 }

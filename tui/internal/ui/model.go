@@ -1214,6 +1214,13 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				Target: row.item.Ref(),
 			}, "", "")
 		}
+	case "t":
+		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
+			row := vis[m.cursor]
+			if row.baseTask != nil {
+				return m, m.sendBaseTaskToToday(*row.baseTask)
+			}
+		}
 	case "e":
 		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
 			row := vis[m.cursor]
@@ -1670,22 +1677,13 @@ func (m Model) View() string {
 				lastGroup = groupKey
 				secHeader := lipgloss.NewStyle().Bold(true).Foreground(r.groupColor).Render("# " + strings.ToUpper(r.groupTitle))
 				b.WriteString("\n" + secHeader + "\n")
+				if r.baseTask != nil {
+					b.WriteString(renderBaseTaskTableHeader(m.width) + "\n")
+				}
 			}
 
 			if r.baseTask != nil {
-				bt := *r.baseTask
-				box := checkOpenStyle.Render("[ ]")
-				namePart := normalStyle.Render(bt.Name)
-				if bt.Estado {
-					box = checkDoneStyle.Render("[✓]")
-					namePart = doneStyle.Render(bt.Name)
-				}
-				if i == m.cursor {
-					raw := fmt.Sprintf("▶ %s %s", box, formatBaseTaskRowPlain(bt, today))
-					b.WriteString(selectedStyle.Render(raw) + "\n")
-				} else {
-					b.WriteString(fmt.Sprintf("  %s %s  %s\n", box, namePart, formatBaseTaskBadges(bt, today)))
-				}
+				b.WriteString(renderBaseTaskTableRow(*r.baseTask, today, m.width, i == m.cursor) + "\n")
 				continue
 			}
 
@@ -1769,7 +1767,7 @@ func (m Model) View() string {
 	}
 
 	if m.tab == tabTareas {
-		b.WriteString(mutedStyle.Render("1-6 vistas · j/k nav · v filtro vista · f categoría · space marcar · enter/z detalle · a nueva · e editar · / buscar · r sync · q salir"))
+		b.WriteString(mutedStyle.Render("1-6 vistas · j/k nav · v vista · f cat · space marcar · t →Hoy · enter/z detalle · a nueva · e editar · / buscar · r sync · q salir"))
 	} else {
 		b.WriteString(mutedStyle.Render("1-6 vistas · j/k nav · J/K orden · m mover · space marcar · a añadir · s sub · z plegar/detalle · o ocultar · >/< indent · e editar · d borrar · q salir"))
 	}
