@@ -19,6 +19,7 @@ interface TareasViewProps {
   onToggleEstado: (task: BaseTask) => void;
   onToggleSubtask: (task: BaseTask, subtask: TaskItem) => void;
   onAddSubtask: (task: BaseTask, text: string) => void;
+  onDeleteSubtask: (task: BaseTask, subtask: TaskItem) => void;
   onUpdateProperties: (task: BaseTask, patch: BaseTaskFrontmatterPatch) => void;
   onUpdateNotes: (task: BaseTask, newNotes: string) => void;
   onSendToHoy: (task: BaseTask) => void;
@@ -36,6 +37,7 @@ interface TaskDetailPanelProps {
   categorySuggestions: string[];
   onToggleSubtask: (task: BaseTask, subtask: TaskItem) => void;
   onAddSubtask: (task: BaseTask, text: string) => void;
+  onDeleteSubtask: (task: BaseTask, subtask: TaskItem) => void;
   onUpdateProperties: (task: BaseTask, patch: BaseTaskFrontmatterPatch) => void;
   onUpdateNotes: (task: BaseTask, newNotes: string) => void;
   onSendToHoy: (task: BaseTask) => void;
@@ -46,6 +48,7 @@ function TaskDetailPanel({
   categorySuggestions,
   onToggleSubtask,
   onAddSubtask,
+  onDeleteSubtask,
   onUpdateProperties,
   onUpdateNotes,
   onSendToHoy,
@@ -183,6 +186,14 @@ function TaskDetailPanel({
                 >
                   {st.text}
                 </button>
+                <button
+                  type="button"
+                  onClick={() => onDeleteSubtask(task, st)}
+                  className="shrink-0 px-1 text-[#414868] hover:text-[#f7768e] active:text-[#f7768e]"
+                  aria-label="Eliminar subtarea"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
               </li>
             ))}
           </ul>
@@ -286,6 +297,7 @@ export function TareasView({
   onToggleEstado,
   onToggleSubtask,
   onAddSubtask,
+  onDeleteSubtask,
   onUpdateProperties,
   onUpdateNotes,
   onSendToHoy,
@@ -622,6 +634,7 @@ export function TareasView({
                       categorySuggestions={categorySuggestions}
                       onToggleSubtask={onToggleSubtask}
                       onAddSubtask={onAddSubtask}
+                      onDeleteSubtask={onDeleteSubtask}
                       onUpdateProperties={onUpdateProperties}
                       onUpdateNotes={onUpdateNotes}
                       onSendToHoy={onSendToHoy}

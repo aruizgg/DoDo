@@ -1216,6 +1216,19 @@ export function App() {
     [baseTasks]
   );
 
+  const handleDeleteBaseSubtask = useCallback(
+    (task: BaseTask, subtask: TaskItem) => {
+      void mutateBaseTaskSubtasks(task, [
+        {
+          kind: 'delete',
+          target: taskToRef(subtask),
+        },
+      ]);
+      showToast('✓ Subtarea eliminada');
+    },
+    [mutateBaseTaskSubtasks, showToast]
+  );
+
   const handleUpdateBaseTaskNotes = useCallback(
     async (task: BaseTask, newNotes: string) => {
       const optimistic = updateBaseTaskNotes(task.rawContent, newNotes);
@@ -1553,6 +1566,7 @@ export function App() {
             onToggleEstado={handleToggleBaseTaskEstado}
             onToggleSubtask={handleToggleBaseSubtask}
             onAddSubtask={handleAddBaseSubtask}
+            onDeleteSubtask={handleDeleteBaseSubtask}
             onUpdateProperties={handleUpdateBaseTaskProps}
             onUpdateNotes={handleUpdateBaseTaskNotes}
             onSendToHoy={handleSendBaseTaskToHoy}

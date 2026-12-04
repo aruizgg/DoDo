@@ -185,16 +185,15 @@ func (m Model) createBaseTaskCmd(name, fecha, categoria, subcategoria string) te
 	}
 }
 
-func (m Model) syncBaseTaskSubtaskOpsCmd(filePath string, ops []markdown.Op, commitMsg, toast string) tea.Cmd {
+func (m Model) syncBaseTaskSubtaskOpsCmd(filePath, baseContent, baseSHA string, ops []markdown.Op, commitMsg, toast string) tea.Cmd {
 	client := m.client
-	existing := m.baseTasks[filePath]
 	opsCopy := append([]markdown.Op(nil), ops...)
 
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 
-		file, err := client.SyncFileOps(ctx, filePath, existing.RawContent, existing.SHA, opsCopy, commitMsg, "")
+		file, err := client.SyncFileOps(ctx, filePath, baseContent, baseSHA, opsCopy, commitMsg, "")
 		if err != nil {
 			return syncedBaseTaskMsg{err: err}
 		}
@@ -434,17 +433,43 @@ func (m Model) updateBaseTaskDetail(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				Target: sub.Ref(),
 				Done:   !sub.Done,
 			}
-			// Optimistic update
-			doc := markdown.Parse(bt.RawContent)
+			// Optimistic update (capture pre-optimistic base for sync!)
+			origRaw := bt.RawContent
+			origSHA := bt.SHA
+			doc := markdown.Parse(origRaw)
 			doc.ApplyOps([]markdown.Op{op})
 			nextRaw := doc.Serialize()
-			m.baseTasks[bt.Path] = markdown.ParseBaseTask(bt.Path, bt.SHA, nextRaw)
+			m.baseTasks[bt.Path] = markdown.ParseBaseTask(bt.Path, origSHA, nextRaw)
 
 			if m.client != nil {
 				m.syncing = true
 				m.statusErr = ""
 				m.statusInfo = "Guardando subtarea..."
-				return m, m.syncBaseTaskSubtaskOpsCmd(bt.Path, []markdown.Op{op}, fmt.Sprintf("todo(Tareas): toggle subtask in %s", bt.Name), "✓ Subtarea actualizada")
+				return m, m.syncBaseTaskSubtaskOpsCmd(bt.Path, origRaw, origSHA, []markdown.Op{op}, fmt.Sprintf("todo(Tareas): toggle subtask in %s", bt.Name), "✓ Subtarea actualizada")
+			}
+		}
+	case "d":
+		if len(bt.Subtasks) > 0 && m.detailCursor < len(bt.Subtasks) {
+			sub := bt.Subtasks[m.detailCursor]
+			op := markdown.Op{
+				Kind:   markdown.OpDelete,
+				Target: sub.Ref(),
+			}
+			origRaw := bt.RawContent
+			origSHA := bt.SHA
+			doc := markdown.Parse(origRaw)
+			doc.ApplyOps([]markdown.Op{op})
+			nextRaw := doc.Serialize()
+			updated := markdown.ParseBaseTask(bt.Path, origSHA, nextRaw)
+			m.baseTasks[bt.Path] = updated
+			if m.detailCursor >= len(updated.Subtasks) && len(updated.Subtasks) > 0 {
+				m.detailCursor = len(updated.Subtasks) - 1
+			}
+			if m.client != nil {
+				m.syncing = true
+				m.statusErr = ""
+				m.statusInfo = "Eliminando subtarea..."
+				return m, m.syncBaseTaskSubtaskOpsCmd(bt.Path, origRaw, origSHA, []markdown.Op{op}, fmt.Sprintf("todo(Tareas): delete subtask in %s", bt.Name), "✓ Subtarea eliminada")
 			}
 		}
 	case "s":
@@ -572,11 +597,13 @@ func (m Model) updateAddBaseSubtask(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			Target:  markdown.TaskRef{Section: "Subtareas"},
 			NewText: val,
 		}
-		// Optimistic update
-		doc := markdown.Parse(bt.RawContent)
+		// Optimistic update (capture pre-optimistic base for sync!)
+		origRaw := bt.RawContent
+		origSHA := bt.SHA
+		doc := markdown.Parse(origRaw)
 		doc.ApplyOps([]markdown.Op{op})
 		nextRaw := doc.Serialize()
-		updated := markdown.ParseBaseTask(bt.Path, bt.SHA, nextRaw)
+		updated := markdown.ParseBaseTask(bt.Path, origSHA, nextRaw)
 		m.baseTasks[bt.Path] = updated
 		if len(updated.Subtasks) > 0 {
 			m.detailCursor = len(updated.Subtasks) - 1
@@ -586,7 +613,7 @@ func (m Model) updateAddBaseSubtask(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.syncing = true
 			m.statusErr = ""
 			m.statusInfo = "Añadiendo subtarea..."
-			return m, m.syncBaseTaskSubtaskOpsCmd(bt.Path, []markdown.Op{op}, fmt.Sprintf("todo(Tareas): add subtask to %s", bt.Name), "✓ Subtarea añadida")
+			return m, m.syncBaseTaskSubtaskOpsCmd(bt.Path, origRaw, origSHA, []markdown.Op{op}, fmt.Sprintf("todo(Tareas): add subtask to %s", bt.Name), "✓ Subtarea añadida")
 		}
 		return m, nil
 	}
@@ -990,6 +1017,6 @@ func (m Model) viewBaseTaskDetail() string {
 		b.WriteString(okStyle.Render("● "+m.statusInfo+" "+m.lastSynced.Format("15:04:05")) + "\n")
 	}
 
-	b.WriteString(mutedStyle.Render("j/k subtareas · space marcar sub · s +sub · n editar nota · x marcar · t →Hoy · e props · esc volver"))
+	b.WriteString(mutedStyle.Render("j/k subtareas · space marcar · s +sub · d borrar sub · n editar nota · x marcar · t →Hoy · e props · esc volver"))
 	return "\n" + b.String() + "\n"
 }
