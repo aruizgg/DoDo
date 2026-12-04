@@ -1217,15 +1217,52 @@ export function App() {
   );
 
   const handleUpdateBaseTaskNotes = useCallback(
-    (task: BaseTask, newNotes: string) => {
-      void persistBaseTaskUpdate(
-        task,
-        (raw) => updateBaseTaskNotes(raw, newNotes),
-        `todo(Tareas): edit notes in ${task.name}`,
-        `✓ Notas guardadas en ${task.name}`
-      );
+    async (task: BaseTask, newNotes: string) => {
+      const optimistic = updateBaseTaskNotes(task.rawContent, newNotes);
+      updateBaseTaskCacheEntry(task.path, optimistic, task.sha);
+      if (!isConfigValid(cfg) || !navigator.onLine) {
+        setSyncState('offline');
+        return;
+      }
+      try {
+        setSyncState('syncing');
+        let currentContent = task.rawContent;
+        let currentSha = task.sha;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          if (attempt > 0 || !currentSha) {
+            const latest = await fetchFile(cfg, task.path);
+            if (latest.status === 'ok') {
+              currentContent = latest.file.content;
+              currentSha = latest.file.sha;
+            }
+          }
+          const nextContent = updateBaseTaskNotes(currentContent, newNotes);
+          try {
+            const newSha = await upsertFile(
+              cfg,
+              task.path,
+              nextContent,
+              currentSha,
+              `todo(Tareas): edit notes in ${task.name}`
+            );
+            baseTasksDirEtagRef.current = undefined;
+            updateBaseTaskCacheEntry(task.path, nextContent, newSha);
+            setSyncState('synced');
+            showToast(`✓ Notas guardadas en ${task.name}`);
+            return;
+          } catch (err) {
+            if (err instanceof Error && err.name === 'GitHubConflictError') {
+              continue;
+            }
+            throw err;
+          }
+        }
+      } catch (err) {
+        setSyncState('error');
+        setSyncError(err instanceof Error ? err.message : 'Error al guardar notas');
+      }
     },
-    [persistBaseTaskUpdate]
+    [cfg, showToast, updateBaseTaskCacheEntry]
   );
 
   const handleSendBaseTaskToHoy = useCallback(

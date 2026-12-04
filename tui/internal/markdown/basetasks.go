@@ -341,8 +341,9 @@ func UpdateBaseTaskNotes(rawContent, newNotes string) string {
 	normAfter := strings.ReplaceAll(afterFM, "\r\n", "\n")
 	lines := strings.Split(normAfter, "\n")
 	subIdx := -1
+	subtareasRe := regexp.MustCompile(`(?i)^#{1,6}\s+subtareas\s*$`)
 	for i, l := range lines {
-		if subtareasHeadingRe.MatchString(strings.TrimSpace(l)) {
+		if subtareasRe.MatchString(strings.TrimSpace(l)) {
 			subIdx = i
 			break
 		}
