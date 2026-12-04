@@ -14,6 +14,7 @@ import {
 import { SettingsModal } from './components/SettingsModal';
 import { SwipeableRow } from './components/SwipeableRow';
 import { TareasView } from './components/TareasView';
+import { CalendarView } from './components/CalendarView';
 import {
   defaultRecurrenceDraft,
   draftToCompactRule,
@@ -73,7 +74,15 @@ import {
 import { parseTaskDisplay } from './lib/taskDisplay';
 
 type SyncState = 'idle' | 'syncing' | 'synced' | 'offline' | 'error';
-type ActiveTab = 'hoy' | 'proximamente' | 'tareas' | 'rutinas' | 'recurrentes' | 'todo' | 'log';
+type ActiveTab =
+  | 'hoy'
+  | 'proximamente'
+  | 'tareas'
+  | 'calendario'
+  | 'rutinas'
+  | 'recurrentes'
+  | 'todo'
+  | 'log';
 type EditableDocKey = 'todo' | 'routines' | 'recurring';
 
 const BASE_TASKS_DIR = 'Archivos/Tareas';
@@ -1084,6 +1093,20 @@ export function App() {
       };
     }
 
+    if (activeTab === 'calendario') {
+      const datedBase = baseTasks.filter((t) => Boolean(t.fechaDate));
+      const datedRecurring = recurringDoc.tasks().filter((t) => Boolean(extractDueDate(t.text)));
+      const datedTodo = todoDoc.tasks().filter((t) => Boolean(extractDueDate(t.text)));
+      const done =
+        datedBase.filter((t) => t.estado).length + datedTodo.filter((t) => t.done).length;
+      const total = datedBase.length + datedRecurring.length + datedTodo.length;
+      return {
+        openCount: total - done,
+        doneCount: done,
+        progressPct: total > 0 ? Math.round((done / total) * 100) : 0,
+      };
+    }
+
     if (activeTab === 'recurrentes') {
       const tasks = recurringDoc.tasks();
       const done = tasks.filter(
@@ -1164,6 +1187,7 @@ export function App() {
     { id: 'hoy', label: 'hoy' },
     { id: 'proximamente', label: 'próximamente' },
     { id: 'tareas', label: 'tareas' },
+    { id: 'calendario', label: 'cal' },
     { id: 'rutinas', label: 'rutinas' },
     { id: 'recurrentes', label: 'recurrentes' },
     { id: 'todo', label: 'todo' },
@@ -1330,15 +1354,17 @@ export function App() {
             <h1 className="truncate text-sm font-semibold tracking-tight text-[#c0caf5]">
               {activeTab === 'tareas'
                 ? 'Archivos/Tareas/'
-                : activeTab === 'rutinas'
-                  ? '_Rutinas.md'
-                  : activeTab === 'recurrentes'
-                    ? '_Recurrentes.md'
-                    : activeTab === 'log'
-                      ? '_Log.md'
-                      : activeTab === 'proximamente'
-                        ? 'Próximamente'
-                        : cfg.path || '_ToDo.md'}
+                : activeTab === 'calendario'
+                  ? 'Calendario'
+                  : activeTab === 'rutinas'
+                    ? '_Rutinas.md'
+                    : activeTab === 'recurrentes'
+                      ? '_Recurrentes.md'
+                      : activeTab === 'log'
+                        ? '_Log.md'
+                        : activeTab === 'proximamente'
+                          ? 'Próximamente'
+                          : cfg.path || '_ToDo.md'}
             </h1>
             {totalQueued > 0 && (
               <span className="border border-[#e0af68]/50 bg-[#e0af68]/10 px-1.5 py-0.5 text-[10px] text-[#e0af68]">
@@ -1572,6 +1598,20 @@ export function App() {
             onSendToHoy={handleSendBaseTaskToHoy}
             onCreateTask={handleCreateBaseTask}
             isSyncing={syncState === 'syncing'}
+          />
+        ) : activeTab === 'calendario' ? (
+          <CalendarView
+            baseTasks={baseTasks}
+            recurringTasks={recurringDoc.tasks()}
+            todoTasks={todoDoc.tasks()}
+            today={today}
+            onToggleBaseTask={handleToggleBaseTaskEstado}
+            onOpenBaseTask={(task) => {
+              setExpandedBaseTaskPath(task.path);
+              setActiveTab('tareas');
+            }}
+            onToggleRecurring={(task) => handleToggle('recurring', task)}
+            onToggleTodo={(task) => handleToggle('todo', task)}
           />
         ) : displayGroups.length === 0 &&
           !(activeTab === 'hoy' && upcomingBaseTasks.length > 0) ? (
@@ -2046,8 +2086,8 @@ export function App() {
         )}
       </main>
 
-      {/* Bottom Neovim-style Quick-Add Prompt (hidden on Log & Tareas tabs) */}
-      {activeTab !== 'log' && activeTab !== 'tareas' && (
+      {/* Bottom Neovim-style Quick-Add Prompt (hidden on Log, Tareas & Calendario tabs) */}
+      {activeTab !== 'log' && activeTab !== 'tareas' && activeTab !== 'calendario' && (
         <form
           onSubmit={handleAdd}
           className="safe-bottom fixed inset-x-0 bottom-0 z-20 mx-auto max-w-xl border-t border-[#292e42] bg-[#0f111a]/95 px-3 pt-2 backdrop-blur-sm"

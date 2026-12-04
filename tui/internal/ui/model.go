@@ -105,6 +105,7 @@ type tabID int
 const (
 	tabHoy tabID = iota
 	tabTareas
+	tabCalendar
 	tabRutinas
 	tabRecurrentes
 	tabTodo
@@ -213,6 +214,10 @@ type Model struct {
 	btEditPath    string
 	btFormErr     string
 	notesArea     textarea.Model
+
+	// Calendar view state
+	calDate       time.Time
+	calTaskCursor int
 }
 
 var (
@@ -299,6 +304,7 @@ func NewModel(cfg config.Config) Model {
 		input:        ti,
 		baseTasksDir: defaultBaseTasksDir,
 		baseTasks:    make(map[string]markdown.BaseTask),
+		calDate:      time.Now(),
 	}
 	m.initSetupInputs(cfg)
 
@@ -930,6 +936,10 @@ func (m Model) updateSetup(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.tab == tabCalendar {
+		return m.updateCalendar(msg)
+	}
+
 	vis := m.visibleRows()
 
 	switch msg.String() {
@@ -942,22 +952,25 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.tab = tabTareas
 		m.cursor = 0
 	case "3":
-		m.tab = tabRutinas
+		m.tab = tabCalendar
 		m.cursor = 0
 	case "4":
-		m.tab = tabRecurrentes
+		m.tab = tabRutinas
 		m.cursor = 0
 	case "5":
-		m.tab = tabTodo
+		m.tab = tabRecurrentes
 		m.cursor = 0
 	case "6":
+		m.tab = tabTodo
+		m.cursor = 0
+	case "7":
 		m.tab = tabLog
 		m.cursor = 0
 	case "tab":
-		m.tab = (m.tab + 1) % 6
+		m.tab = (m.tab + 1) % 7
 		m.cursor = 0
 	case "shift+tab":
-		m.tab = (m.tab + 5) % 6
+		m.tab = (m.tab + 6) % 7
 		m.cursor = 0
 	case "v":
 		if m.tab == tabTareas {
@@ -1587,20 +1600,38 @@ func (m Model) View() string {
 	// Top statusline
 	visAll := m.visibleRows()
 	doneCount := 0
-	for _, r := range visAll {
-		if r.baseTask != nil {
-			if r.baseTask.Estado {
+	totalCount := len(visAll)
+	if m.tab == tabCalendar {
+		cur := m.selectedCalDate()
+		monthPrefix := cur.Format("2006-01-")
+		totalCount = 0
+		for dISO, list := range m.calendarEntriesByDate() {
+			if !strings.HasPrefix(dISO, monthPrefix) {
+				continue
+			}
+			for _, e := range list {
+				totalCount++
+				if e.done {
+					doneCount++
+				}
+			}
+		}
+	} else {
+		for _, r := range visAll {
+			if r.baseTask != nil {
+				if r.baseTask.Estado {
+					doneCount++
+				}
+			} else if r.item.Done {
 				doneCount++
 			}
-		} else if r.item.Done {
-			doneCount++
 		}
 	}
-	openCount := len(visAll) - doneCount
+	openCount := totalCount - doneCount
 
 	headerLeft := titleStyle.Render("❯ " + m.cfg.Path)
 	headerRight := mutedStyle.Render(fmt.Sprintf("%d open · %d done  ", openCount, doneCount)) +
-		renderProgressBar(doneCount, len(visAll), 14)
+		renderProgressBar(doneCount, totalCount, 14)
 	b.WriteString(headerLeft + "   " + headerRight + "\n")
 
 	// tmux-style tabs
@@ -1610,10 +1641,11 @@ func (m Model) View() string {
 	}{
 		{tabHoy, "1:HOY"},
 		{tabTareas, "2:TAREAS"},
-		{tabRutinas, "3:RUTINAS"},
-		{tabRecurrentes, "4:RECURRENTES"},
-		{tabTodo, "5:TODO"},
-		{tabLog, "6:LOG"},
+		{tabCalendar, "3:CAL"},
+		{tabRutinas, "4:RUTINAS"},
+		{tabRecurrentes, "5:RECURRENTES"},
+		{tabTodo, "6:TODO"},
+		{tabLog, "7:LOG"},
 	}
 	var tabParts []string
 	for _, tl := range tabLabels {
@@ -1641,7 +1673,9 @@ func (m Model) View() string {
 		b.WriteString(subHdr + "\n")
 	}
 
-	if m.tab == tabLog {
+	if m.tab == tabCalendar {
+		b.WriteString(m.viewCalendar())
+	} else if m.tab == tabLog {
 		lines := strings.Split(strings.ReplaceAll(m.docs[docLog].rawContent, "\r\n", "\n"), "\n")
 		shown := 0
 		for _, l := range lines {
@@ -1797,10 +1831,12 @@ func (m Model) View() string {
 		b.WriteString(mutedStyle.Render("○ Listo") + "\n")
 	}
 
-	if m.tab == tabTareas {
-		b.WriteString(mutedStyle.Render("1-6 vistas · j/k nav · v vista · f cat · space marcar · t →Hoy · enter/z detalle · a nueva · e editar · / buscar · r sync · q salir"))
+	if m.tab == tabCalendar {
+		b.WriteString(mutedStyle.Render("1-7 vistas · ←→↑↓/hjkl día · [/] mes · g hoy · J/K tarea · space marcar · enter/z abrir nota · q salir"))
+	} else if m.tab == tabTareas {
+		b.WriteString(mutedStyle.Render("1-7 vistas · j/k nav · v vista · f cat · space marcar · t →Hoy · enter/z detalle · a nueva · e editar · / buscar · r sync · q salir"))
 	} else {
-		b.WriteString(mutedStyle.Render("1-6 vistas · j/k nav · J/K orden · m mover · space marcar · a añadir · s sub · z plegar/detalle · o ocultar · >/< indent · e editar · d borrar · q salir"))
+		b.WriteString(mutedStyle.Render("1-7 vistas · j/k nav · J/K orden · m mover · space marcar · a añadir · s sub · z plegar/detalle · o ocultar · >/< indent · e editar · d borrar · q salir"))
 	}
 	return "\n" + b.String() + "\n"
 }
