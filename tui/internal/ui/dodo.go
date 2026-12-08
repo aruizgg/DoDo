@@ -6,40 +6,41 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// renderDodoArt renders a compact 3-row (6x10 pixel) Tokyo Night pixel-art dodo
-// using Unicode upper half-blocks (▀) so it sits neatly beside the TUI header
-// without consuming any extra vertical space.
+// renderDodoArt renders a chonky sitting pixel-art dodo (10x12 pixels -> 5x12 terminal cells)
+// in Tokyo Night colors using Unicode half-blocks (▀ / ▄).
 func renderDodoArt() string {
 	// Palette:
 	//   '.' = transparent
-	//   'b' = slate blue body (#7aa2f7)
-	//   'd' = darker wing/shadow (#565f89)
-	//   'c' = light belly (#a9b1d6)
-	//   'w' = eye highlight (#e2e8f0)
-	//   'k' = hooked golden beak (#e0af68)
-	//   't' = fluffy lavender tail tuft (#bb9af7)
-	//   'f' = orange feet (#ff9e64)
-	grid := [6]string{
-		"...bb.....",
-		".kkbwb....",
-		"k...bbdt..",
-		"...bdcbtt.",
-		"....bccd..",
-		"....f.f...",
+	//   'w' = fluffy white (#e2e8f0)
+	//   'l' = soft lavender shading (#bb9af7)
+	//   'y' = warm golden face & belly (#e0af68)
+	//   'p' = deep purple beak, eye & sitting feet (#4b3f72)
+	//   'k' = darker outline/eye core (#24283b)
+	//   'd' = wing edge shadow (#7aa2f7)
+	grid := [10]string{
+		"....wwww....",
+		"..llwyyyw...",
+		".lwwykyypp..",
+		".lwwyyyyppw.",
+		".lwddyyyyyw.",
+		".lwwdyyyyyw.",
+		"wlwwdyyyyyw.",
+		"wllwwyyyypp.",
+		".lllppyypp..",
+		"....pp..p...",
 	}
 
 	palette := map[byte]lipgloss.Color{
-		'b': lipgloss.Color("#7aa2f7"),
-		'd': lipgloss.Color("#565f89"),
-		'c': lipgloss.Color("#a9b1d6"),
 		'w': lipgloss.Color("#e2e8f0"),
-		'k': lipgloss.Color("#e0af68"),
-		't': lipgloss.Color("#bb9af7"),
-		'f': lipgloss.Color("#ff9e64"),
+		'l': lipgloss.Color("#bb9af7"),
+		'y': lipgloss.Color("#e0af68"),
+		'p': lipgloss.Color("#4b3f72"),
+		'k': lipgloss.Color("#24283b"),
+		'd': lipgloss.Color("#7aa2f7"),
 	}
 
-	rows := make([]string, 0, 3)
-	for y := 0; y < 6; y += 2 {
+	rows := make([]string, 0, 5)
+	for y := 0; y < len(grid); y += 2 {
 		var row strings.Builder
 		top := grid[y]
 		bot := grid[y+1]
