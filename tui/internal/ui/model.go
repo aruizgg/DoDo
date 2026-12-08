@@ -1871,13 +1871,7 @@ func (m Model) View() string {
 	} else {
 		b.WriteString(mutedStyle.Render("1-7 vistas · j/k nav · J/K orden · m mover · space marcar · a añadir · s sub · z plegar/detalle · o ocultar · >/< indent · e editar · d borrar · q salir"))
 	}
-	mainView := b.String()
-	if m.width >= 80 && m.tab != tabTareas {
-		leftPane := lipgloss.NewStyle().Width(m.width - 12).Render(mainView)
-		rightPane := lipgloss.NewStyle().PaddingTop(1).Render(renderDodoArt())
-		return "\n" + lipgloss.JoinHorizontal(lipgloss.Top, leftPane, "  ", rightPane) + "\n"
-	}
-	return "\n" + mainView + "\n"
+	return "\n" + b.String() + "\n"
 }
 
 func (m Model) viewAddRecurring() string {
