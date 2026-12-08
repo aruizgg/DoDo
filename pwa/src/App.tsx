@@ -596,11 +596,22 @@ export function App() {
       return;
     }
 
+    const nextDone = !task.done;
     enqueueOp(docKey, {
       kind: 'toggle',
       target: taskToRef(task),
-      done: !task.done,
+      done: nextDone,
     });
+    if (docKey === 'todo') {
+      const linked = findLinkedBaseTask(task.text);
+      if (linked && linked.estado !== nextDone) {
+        void mutateBaseTaskFrontmatter(
+          linked,
+          { estado: nextDone },
+          `todo(${linked.name}.md): ${nextDone ? 'complete' : 'reopen'}`
+        );
+      }
+    }
   };
 
   const proximamenteSectionName = useMemo(

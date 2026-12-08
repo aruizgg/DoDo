@@ -194,7 +194,7 @@ describe('countdown & upcoming math', () => {
       tone: 'soon',
     });
     expect(formatCountdown('2026-12-12', today)).toEqual({
-      label: '2026-12-12',
+      label: '12-12-2026',
       tone: 'future',
     });
     expect(formatCountdown('', today)).toBeNull();

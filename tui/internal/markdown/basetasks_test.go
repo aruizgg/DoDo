@@ -182,8 +182,15 @@ func TestDaysUntilDateAndCountdown(t *testing.T) {
 		{"2026-12-04", 0, true, "hoy"},
 		{"2026-12-07", 3, true, "en 3d"},
 		{"2026-12-11", 7, true, "en 7d"},
-		{"2027-02-01", 59, true, "2027-02-01"},
+		{"2027-02-01", 59, true, "01-02-2027"},
 		{"", 0, false, ""},
+	}
+
+	if got := NormalizeInputDateToISO("14-01-2027"); got != "2027-01-14" {
+		t.Fatalf("NormalizeInputDateToISO(14-01-2027) = %q, want 2027-01-14", got)
+	}
+	if got := NormalizeInputDateToISO("2027-01-14"); got != "2027-01-14" {
+		t.Fatalf("NormalizeInputDateToISO(2027-01-14) = %q, want 2027-01-14", got)
 	}
 
 	for _, tc := range cases {

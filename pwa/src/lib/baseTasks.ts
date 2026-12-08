@@ -321,6 +321,14 @@ export function daysUntilDate(
   return target - today;
 }
 
+export function formatDateDMY(iso: string): string {
+  const s = iso.trim();
+  if (s.length >= 10 && s[4] === '-' && s[7] === '-') {
+    return `${s.slice(8, 10)}-${s.slice(5, 7)}-${s.slice(0, 4)}`;
+  }
+  return s;
+}
+
 export function formatCountdown(
   fechaDate: string,
   todayStr: string = todayIso()
@@ -330,7 +338,7 @@ export function formatCountdown(
   if (d < 0) return { label: `vencida ${Math.abs(d)}d`, tone: 'overdue' };
   if (d === 0) return { label: 'hoy', tone: 'overdue' };
   if (d <= 7) return { label: `en ${d}d`, tone: 'soon' };
-  return { label: fechaDate, tone: 'future' };
+  return { label: formatDateDMY(fechaDate), tone: 'future' };
 }
 
 export function isUpcomingWithin7Days(

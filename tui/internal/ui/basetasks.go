@@ -43,6 +43,12 @@ type syncedBaseTaskMsg struct {
 	err   error
 }
 
+type deletedBaseTaskMsg struct {
+	path  string
+	toast string
+	err   error
+}
+
 func (m Model) sortedBaseTasks() []markdown.BaseTask {
 	out := make([]markdown.BaseTask, 0, len(m.baseTasks))
 	for _, bt := range m.baseTasks {
@@ -214,7 +220,10 @@ func sanitizeBaseTaskName(name string) string {
 }
 
 func (m *Model) toggleBaseTaskEstado(bt markdown.BaseTask) tea.Cmd {
-	nextEstado := !bt.Estado
+	return m.setBaseTaskEstado(bt, !bt.Estado)
+}
+
+func (m *Model) setBaseTaskEstado(bt markdown.BaseTask, nextEstado bool) tea.Cmd {
 	patch := markdown.BaseTaskPatch{Estado: &nextEstado}
 
 	// Optimistic local update
@@ -235,13 +244,56 @@ func (m *Model) toggleBaseTaskEstado(bt markdown.BaseTask) tea.Cmd {
 	return m.syncBaseTaskPatchCmd(bt.Path, patch, fmt.Sprintf("todo(Tareas): toggle %s", bt.Name), toast)
 }
 
+func (m *Model) deleteBaseTask(bt markdown.BaseTask) tea.Cmd {
+	delete(m.baseTasks, bt.Path)
+	m.clampCursor()
+
+	if m.client == nil {
+		return nil
+	}
+	m.syncing = true
+	m.statusErr = ""
+	m.statusInfo = "Eliminando " + bt.Name + ".md..."
+
+	client := m.client
+	filePath := bt.Path
+	sha := bt.SHA
+	name := bt.Name
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		currentSHA := sha
+		for attempt := 0; attempt < 4; attempt++ {
+			if attempt > 0 || currentSHA == "" {
+				latest, err := client.FetchFile(ctx, filePath, "")
+				if errors.Is(err, github.ErrNotFound) {
+					return deletedBaseTaskMsg{path: filePath, toast: "✓ Eliminada " + name}
+				}
+				if err != nil {
+					return deletedBaseTaskMsg{path: filePath, err: err}
+				}
+				currentSHA = latest.SHA
+			}
+			err := client.DeleteFile(ctx, filePath, currentSHA, fmt.Sprintf("todo(Tareas): delete %s", name))
+			if err == nil {
+				return deletedBaseTaskMsg{path: filePath, toast: "✓ Eliminada " + name}
+			}
+			if errors.Is(err, github.ErrConflict) {
+				continue
+			}
+			return deletedBaseTaskMsg{path: filePath, err: err}
+		}
+		return deletedBaseTaskMsg{path: filePath, err: fmt.Errorf("no se pudo eliminar %s", name)}
+	}
+}
+
 func (m *Model) openAddBaseTaskWizard() tea.Cmd {
 	fields := []struct {
 		placeholder string
 		value       string
 	}{
 		{"Nombre de la tarea...", ""},
-		{"YYYY-MM-DD (opcional)", ""},
+		{"DD-MM-YYYY (opcional)", ""},
 		{"[[MUIA.base]] o categoría...", ""},
 		{"Subcategoría (opcional)", ""},
 	}
@@ -264,11 +316,15 @@ func (m *Model) openAddBaseTaskWizard() tea.Cmd {
 }
 
 func (m *Model) openEditBaseTaskModal(bt markdown.BaseTask) tea.Cmd {
+	displayFecha := markdown.FormatDateDMY(bt.FechaDate)
+	if displayFecha == "" {
+		displayFecha = bt.Fecha
+	}
 	fields := []struct {
 		placeholder string
 		value       string
 	}{
-		{"YYYY-MM-DD (opcional)", bt.Fecha},
+		{"DD-MM-YYYY (opcional)", displayFecha},
 		{"[[MUIA.base]] o categoría...", bt.CategoriaRaw},
 		{"Subcategoría (opcional)", bt.Subcategoria},
 	}
@@ -340,7 +396,7 @@ func (m Model) commitBaseTaskForm(isAdd bool, returnMode viewMode) (tea.Model, t
 			m.btFormErr = "El nombre no puede estar vacío."
 			return m, nil
 		}
-		fecha := strings.TrimSpace(m.btInputs[1].Value())
+		fecha := markdown.NormalizeInputDateToISO(m.btInputs[1].Value())
 		categoria := strings.TrimSpace(m.btInputs[2].Value())
 		subcategoria := strings.TrimSpace(m.btInputs[3].Value())
 		for i := range m.btInputs {
@@ -363,7 +419,7 @@ func (m Model) commitBaseTaskForm(isAdd bool, returnMode viewMode) (tea.Model, t
 		m.mode = returnMode
 		return m, nil
 	}
-	fecha := strings.TrimSpace(m.btInputs[0].Value())
+	fecha := markdown.NormalizeInputDateToISO(m.btInputs[0].Value())
 	categoria := strings.TrimSpace(m.btInputs[1].Value())
 	subcategoria := strings.TrimSpace(m.btInputs[2].Value())
 	patch := markdown.BaseTaskPatch{

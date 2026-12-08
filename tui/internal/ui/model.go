@@ -777,6 +777,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case deletedBaseTaskMsg:
+		m.syncing = false
+		if msg.err != nil {
+			m.statusErr = "Error al eliminar tarea: " + msg.err.Error()
+			m.statusInfo = ""
+			return m, nil
+		}
+		delete(m.baseTasks, msg.path)
+		m.baseTasksETag = ""
+		m.lastSynced = time.Now()
+		m.statusErr = ""
+		m.statusInfo = msg.toast
+		m.clampCursor()
+		return m, nil
+
 	case syncedBaseTaskMsg:
 		m.syncing = false
 		if msg.err != nil {
@@ -1137,11 +1152,19 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					NewText: nextText,
 				}, logEntry, toast)
 			}
-			return m, m.queueOp(row.key, markdown.Op{
+			nextDone := !row.item.Done
+			todoCmd := m.queueOp(row.key, markdown.Op{
 				Kind:   markdown.OpToggle,
 				Target: row.item.Ref(),
-				Done:   !row.item.Done,
+				Done:   nextDone,
 			}, "", "")
+			if row.key == docTodo {
+				if linked := m.findLinkedBaseTask(row.item.Text); linked != nil && linked.Estado != nextDone {
+					btCmd := m.setBaseTaskEstado(*linked, nextDone)
+					return m, tea.Batch(todoCmd, btCmd)
+				}
+			}
+			return m, todoCmd
 		}
 	case "a":
 		if m.tab == tabLog {
@@ -1263,7 +1286,7 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, textinput.Blink
 		}
 	case "d":
-		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) && vis[m.cursor].baseTask == nil {
+		if m.tab != tabLog && len(vis) > 0 && m.cursor < len(vis) {
 			m.mode = modeConfirmDelete
 		}
 	case "/":
@@ -1531,6 +1554,9 @@ func (m Model) updateConfirmDelete(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mode = modeList
 		if len(vis) > 0 && m.cursor < len(vis) {
 			row := vis[m.cursor]
+			if row.baseTask != nil {
+				return m, m.deleteBaseTask(*row.baseTask)
+			}
 			return m, m.queueOp(row.key, markdown.Op{
 				Kind:   markdown.OpDelete,
 				Target: row.item.Ref(),
@@ -1816,7 +1842,11 @@ func (m Model) View() string {
 		b.WriteString(titleStyle.Render("❯ /") + m.input.View() + "\n")
 	case modeConfirmDelete:
 		if len(visAll) > 0 && m.cursor < len(visAll) {
-			b.WriteString(errStyle.Render(fmt.Sprintf("¿Eliminar %q? (y/n)", markdown.CleanTaskTitle(visAll[m.cursor].item.Text))) + "\n")
+			if visAll[m.cursor].baseTask != nil {
+				b.WriteString(errStyle.Render(fmt.Sprintf("¿Eliminar nota %q? (y/n)", visAll[m.cursor].baseTask.Name+".md")) + "\n")
+			} else {
+				b.WriteString(errStyle.Render(fmt.Sprintf("¿Eliminar %q? (y/n)", markdown.CleanTaskTitle(visAll[m.cursor].item.Text))) + "\n")
+			}
 		}
 	}
 
@@ -1834,7 +1864,7 @@ func (m Model) View() string {
 	if m.tab == tabCalendar {
 		b.WriteString(mutedStyle.Render("1-7 vistas · ←→↑↓/hjkl día · [/] mes · g hoy · J/K tarea · space marcar · enter/z abrir nota · q salir"))
 	} else if m.tab == tabTareas {
-		b.WriteString(mutedStyle.Render("1-7 vistas · j/k nav · v vista · f cat · space marcar · t →Hoy · enter/z detalle · a nueva · e editar · / buscar · r sync · q salir"))
+		b.WriteString(mutedStyle.Render("1-7 vistas · j/k nav · v vista · f cat · space marcar · t →Hoy · enter/z detalle · a nueva · e editar · d borrar · / buscar · q salir"))
 	} else {
 		b.WriteString(mutedStyle.Render("1-7 vistas · j/k nav · J/K orden · m mover · space marcar · a añadir · s sub · z plegar/detalle · o ocultar · >/< indent · e editar · d borrar · q salir"))
 	}

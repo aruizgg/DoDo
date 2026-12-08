@@ -417,12 +417,57 @@ func IsUpcomingWithin7Days(t BaseTask, todayStr string) bool {
 	return ok && days <= 7
 }
 
+// FormatDateDMY converts "YYYY-MM-DD" (or "YYYY-MM-DDTHH:MM:SS") to "DD-MM-YYYY" for display.
+func FormatDateDMY(iso string) string {
+	s := strings.TrimSpace(iso)
+	if len(s) >= 10 && s[4] == '-' && s[7] == '-' {
+		return s[8:10] + "-" + s[5:7] + "-" + s[0:4]
+	}
+	return s
+}
+
+// NormalizeInputDateToISO accepts "DD-MM-YYYY", "DD/MM/YYYY", or "YYYY-MM-DD" (with optional time suffix)
+// and returns ISO "YYYY-MM-DD" (preserving any time suffix) for Obsidian YAML frontmatter compatibility.
+func NormalizeInputDateToISO(input string) string {
+	s := strings.TrimSpace(input)
+	if s == "" {
+		return ""
+	}
+	datePart := s
+	suffix := ""
+	if idx := strings.IndexAny(s, "T "); idx >= 0 {
+		datePart = s[:idx]
+		suffix = s[idx:]
+	}
+	norm := strings.ReplaceAll(datePart, "/", "-")
+	parts := strings.Split(norm, "-")
+	if len(parts) == 3 {
+		// DD-MM-YYYY -> YYYY-MM-DD
+		if len(parts[0]) <= 2 && len(parts[1]) <= 2 && len(parts[2]) == 4 {
+			d := parts[0]
+			if len(d) == 1 {
+				d = "0" + d
+			}
+			m := parts[1]
+			if len(m) == 1 {
+				m = "0" + m
+			}
+			return parts[2] + "-" + m + "-" + d + suffix
+		}
+		// Already YYYY-MM-DD
+		if len(parts[0]) == 4 {
+			return norm + suffix
+		}
+	}
+	return s
+}
+
 // FormatCountdown returns a human-readable Spanish countdown badge:
-// "vencida Xd", "hoy", "en Xd" (up to 30d), or "YYYY-MM-DD".
+// "vencida Xd", "hoy", "en Xd" (up to 30d), or "DD-MM-YYYY".
 func FormatCountdown(fechaDate, todayStr string) string {
 	days, ok := DaysUntilDate(fechaDate, todayStr)
 	if !ok {
-		return fechaDate
+		return FormatDateDMY(fechaDate)
 	}
 	if days < 0 {
 		return fmt.Sprintf("vencida %dd", -days)
@@ -433,7 +478,7 @@ func FormatCountdown(fechaDate, todayStr string) string {
 	if days <= 30 {
 		return fmt.Sprintf("en %dd", days)
 	}
-	return fechaDate
+	return FormatDateDMY(fechaDate)
 }
 
 // SortBaseTasks sorts tasks in-place by FechaDate ASC (dated before undated),

@@ -241,6 +241,52 @@ func (c *Client) UpsertFile(ctx context.Context, filePath, content, sha, message
 	return parsed.Content.SHA, nil
 }
 
+// DeleteFile removes a file from GitHub using its blob SHA.
+func (c *Client) DeleteFile(ctx context.Context, filePath, sha, message string) error {
+	payload := struct {
+		Message string `json:"message"`
+		SHA     string `json:"sha"`
+		Branch  string `json:"branch,omitempty"`
+	}{
+		Message: message,
+		SHA:     sha,
+		Branch:  c.cfg.Branch,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.contentsURLFor(filePath), bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	c.setHeaders(req)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+
+	if resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	if resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusUnprocessableEntity {
+		return ErrConflict
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("github DELETE %s (%d): %s", filePath, resp.StatusCode, extractErrorMessage(body))
+	}
+	return nil
+}
+
 // SyncFileOps applies atomic task operations against any file path with automatic 409 rebase.
 func (c *Client) SyncFileOps(ctx context.Context, filePath, baseContent, baseSHA string, ops []markdown.Op, commitMsg, defaultTemplate string) (RemoteFile, error) {
 	if len(ops) == 0 {
