@@ -1,6 +1,6 @@
-# Obsidian Manager (`_ToDo.md`)
+# DoDo
 
-Herramienta ligera y sin servidores para gestionar tu nota `_ToDo.md` de Obsidian desde **el móvil (PWA)** y desde **la terminal en PC / Omarchy (TUI en Go)**, sincronizando directamente con tu repositorio de GitHub y **evitando conflictos de Git**.
+Herramienta ligera y sin servidores para gestionar tus notas de tareas de Obsidian (`_ToDo.md`, `_Rutinas.md`, `_Recurrentes.md`, `Archivos/Tareas/*.md` y `_Log.md`) desde **el móvil (PWA)** y desde **la terminal en PC / Omarchy (TUI en Go)**, sincronizando directamente con tu repositorio de GitHub y **evitando conflictos de Git**.
 
 ---
 

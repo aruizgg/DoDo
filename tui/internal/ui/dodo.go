@@ -6,26 +6,24 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// renderDodoArt renders a crisp 16x16 pixel-art DoDo head (8x16 terminal cells)
+// renderDodoArt renders a compact 14x14 pixel-art DoDo head (7x14 terminal cells)
 // using Unicode half-blocks (▀ / ▄).
 func renderDodoArt() string {
-	grid := [16]string{
-		"......ooqo......",
-		"....olwwwllo....",
-		"..olwwwwwwwl....",
-		"..pwwwwwwwwwl...",
-		".qwwwwwwwwwww...",
-		".lwwossowwwwoo..",
-		".wwwsyysqllosq..",
-		"qwwoyqwyyssysq..",
-		"qwwoyqqyyyyyqq..",
-		"olwpyyyyyyyyqqq.",
-		".lwwyyyyyyyqppp.",
-		".qlwqyyyyyoppppq",
-		"..lwwpssssqppppq",
-		"...ooooooopppppo",
-		"...........oopp.",
-		"............oq..",
+	grid := [14]string{
+		".....ooqo.....",
+		"...olwwwlo....",
+		"..lwwwwwwwl...",
+		".qwwwwwwwww...",
+		".lwwossowwoo..",
+		"qwwsyysqllsq..",
+		"qwwoyqwysysq..",
+		"qwwoyqqyyyyq..",
+		"olwyyyyyyyqqq.",
+		".lwwyyyyyqppp.",
+		".qlwyyyyoppppq",
+		"..lwwsssqppppq",
+		"...ooooooppppo",
+		"..........oop.",
 	}
 
 	palette := map[byte]lipgloss.Color{
@@ -38,7 +36,7 @@ func renderDodoArt() string {
 		'y': lipgloss.Color("#fcd486"),
 	}
 
-	rows := make([]string, 0, 8)
+	rows := make([]string, 0, 7)
 	for y := 0; y < len(grid); y += 2 {
 		var row strings.Builder
 		top := grid[y]

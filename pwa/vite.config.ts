@@ -12,9 +12,9 @@ export default defineConfig({
       registerType: 'autoUpdate',
       includeAssets: ['icon-192.png', 'icon-512.png'],
       manifest: {
-        name: 'Obsidian ToDo',
-        short_name: 'ToDo',
-        description: 'Gestión rápida y sin conflictos de _ToDo.md en Obsidian vía GitHub',
+        name: 'DoDo',
+        short_name: 'DoDo',
+        description: 'DoDo — Gestión rápida y sin conflictos de tus notas y tareas en Obsidian vía GitHub',
         theme_color: '#0f111a',
         background_color: '#0f111a',
         display: 'standalone',
