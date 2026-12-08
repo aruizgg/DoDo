@@ -1655,10 +1655,9 @@ func (m Model) View() string {
 	}
 	openCount := totalCount - doneCount
 
-	headerLeft := titleStyle.Render("❯ " + m.cfg.Path)
+	headerLeft := titleStyle.Render("❯ DoDo") + mutedStyle.Render(" · "+m.cfg.Path)
 	headerRight := mutedStyle.Render(fmt.Sprintf("%d open · %d done  ", openCount, doneCount)) +
 		renderProgressBar(doneCount, totalCount, 14)
-	b.WriteString(headerLeft + "   " + headerRight + "\n")
 
 	// tmux-style tabs
 	tabLabels := []struct {
@@ -1681,8 +1680,16 @@ func (m Model) View() string {
 			tabParts = append(tabParts, inactiveTabStyle.Render(tl.label))
 		}
 	}
-	b.WriteString(strings.Join(tabParts, "   ") + "\n")
-	b.WriteString(mutedStyle.Render(strings.Repeat("─", 72)) + "\n")
+
+	leftHeaderBlock := headerLeft + "   " + headerRight + "\n" +
+		strings.Join(tabParts, "   ") + "\n" +
+		mutedStyle.Render(strings.Repeat("─", 72))
+
+	if m.width == 0 || m.width >= 86 {
+		b.WriteString(lipgloss.JoinHorizontal(lipgloss.Top, leftHeaderBlock, "   ", renderDodoArt()) + "\n")
+	} else {
+		b.WriteString(leftHeaderBlock + "\n")
+	}
 
 	if m.tab == tabTareas {
 		catLabel := m.btCatFilter
