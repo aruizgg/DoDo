@@ -6,40 +6,42 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// renderDodoArt renders a compact pixel-art dodo head (8x12 pixels -> 4x12 terminal cells)
-// in Tokyo Night colors using Unicode half-blocks (▀ / ▄).
+// renderDodoArt renders a crisp 12x14 pixel-art dodo head (6x14 terminal cells)
+// using Unicode half-blocks (▀ / ▄) faithfully styled after the user's DoDo mascot.
 func renderDodoArt() string {
 	// Palette:
 	//   '.' = transparent
-	//   'w' = fluffy white feathers (#e2e8f0)
-	//   'l' = soft lavender shading (#bb9af7)
-	//   'y' = warm golden face (#e0af68)
-	//   'p' = chunky purple beak (#5a4b81)
-	//   'q' = darker beak shadow (#362c54)
-	//   'k' = dark eye core (#1a1b26)
-	//   'e' = bright eye sparkle (#ffffff)
-	grid := [8]string{
-		"...llwwww...",
-		"..lwwwwwwl..",
-		".lwwyyyyww..",
-		".lwyekyyyk..",
-		".lwykkyppp..",
-		"..lwyypppq..",
-		"...lwwyppq..",
-		"....lwww....",
+	//   'o' = deep purple outline (#24143e)
+	//   'p' = chunky purple beak (#422a66)
+	//   'w' = crisp white feathers & eye shine (#faf8ff)
+	//   'l' = soft lavender shading (#d8c4f4)
+	//   's' = warm peach brow/chin shadow (#ecb286)
+	//   'y' = warm golden face (#fcd486)
+	grid := [12]string{
+		"....oooooo....",
+		"..oowwwwwloo..",
+		".olwwwwwwwwlo.",
+		".olwwooowwwlo.",
+		".olwosssoswlo.",
+		".olwyowoyysyo.",
+		".olwyyooyyyoo.",
+		".olwyyyyyyopp.",
+		".olwsyyyyoppp.",
+		"..olwosssopppo",
+		"llllwwlllopppo",
+		"lwwwwwwwwwlo.o",
 	}
 
 	palette := map[byte]lipgloss.Color{
-		'w': lipgloss.Color("#e2e8f0"),
-		'l': lipgloss.Color("#bb9af7"),
-		'y': lipgloss.Color("#e0af68"),
-		'p': lipgloss.Color("#5a4b81"),
-		'q': lipgloss.Color("#362c54"),
-		'k': lipgloss.Color("#1a1b26"),
-		'e': lipgloss.Color("#ffffff"),
+		'o': lipgloss.Color("#24143e"),
+		'p': lipgloss.Color("#422a66"),
+		'w': lipgloss.Color("#faf8ff"),
+		'l': lipgloss.Color("#d8c4f4"),
+		's': lipgloss.Color("#ecb286"),
+		'y': lipgloss.Color("#fcd486"),
 	}
 
-	rows := make([]string, 0, 4)
+	rows := make([]string, 0, 6)
 	for y := 0; y < len(grid); y += 2 {
 		var row strings.Builder
 		top := grid[y]
