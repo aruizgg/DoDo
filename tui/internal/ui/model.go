@@ -1872,8 +1872,8 @@ func (m Model) View() string {
 		b.WriteString(mutedStyle.Render("1-7 vistas · j/k nav · J/K orden · m mover · space marcar · a añadir · s sub · z plegar/detalle · o ocultar · >/< indent · e editar · d borrar · q salir"))
 	}
 	mainView := b.String()
-	if m.width >= 106 && m.tab != tabTareas {
-		leftPane := lipgloss.NewStyle().Width(m.width - 28).Render(mainView)
+	if m.width >= 96 && m.tab != tabTareas {
+		leftPane := lipgloss.NewStyle().Width(m.width - 22).Render(mainView)
 		rightPane := lipgloss.NewStyle().PaddingTop(1).Render(renderDodoArt())
 		return "\n" + lipgloss.JoinHorizontal(lipgloss.Top, leftPane, "  ", rightPane) + "\n"
 	}
