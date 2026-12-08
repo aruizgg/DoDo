@@ -246,3 +246,17 @@ func TestSortBaseTasks(t *testing.T) {
 		}
 	}
 }
+
+func TestLinkedSubtaskFormatAndParse(t *testing.T) {
+	formatted := FormatLinkedSubtask("Presentación Metaheurística 3", "Hacer diapositivas")
+	if formatted != "[[Presentación Metaheurística 3]] · Hacer diapositivas" {
+		t.Fatalf("unexpected formatted: %q", formatted)
+	}
+	parent, sub, ok := ParseLinkedSubtask(formatted)
+	if !ok || parent != "Presentación Metaheurística 3" || sub != "Hacer diapositivas" {
+		t.Fatalf("ParseLinkedSubtask(%q) = (%q, %q, %v)", formatted, parent, sub, ok)
+	}
+	if _, _, ok := ParseLinkedSubtask("[[Presentación Metaheurística 3]]"); ok {
+		t.Fatalf("plain wikilink should not parse as linked subtask")
+	}
+}

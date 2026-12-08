@@ -484,25 +484,12 @@ func (m Model) updateBaseTaskDetail(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case " ", "enter":
 		if len(bt.Subtasks) > 0 && m.detailCursor < len(bt.Subtasks) {
 			sub := bt.Subtasks[m.detailCursor]
-			op := markdown.Op{
-				Kind:   markdown.OpToggle,
-				Target: sub.Ref(),
-				Done:   !sub.Done,
+			nextDone := !sub.Done
+			btCmd := m.setBaseSubtaskDone(bt, sub, nextDone)
+			if todoCmd := m.syncLinkedSubtaskInTodo(bt.Name, sub.Text, nextDone); todoCmd != nil {
+				return m, tea.Batch(btCmd, todoCmd)
 			}
-			// Optimistic update (capture pre-optimistic base for sync!)
-			origRaw := bt.RawContent
-			origSHA := bt.SHA
-			doc := markdown.Parse(origRaw)
-			doc.ApplyOps([]markdown.Op{op})
-			nextRaw := doc.Serialize()
-			m.baseTasks[bt.Path] = markdown.ParseBaseTask(bt.Path, origSHA, nextRaw)
-
-			if m.client != nil {
-				m.syncing = true
-				m.statusErr = ""
-				m.statusInfo = "Guardando subtarea..."
-				return m, m.syncBaseTaskSubtaskOpsCmd(bt.Path, origRaw, origSHA, []markdown.Op{op}, fmt.Sprintf("todo(Tareas): toggle subtask in %s", bt.Name), "✓ Subtarea actualizada")
-			}
+			return m, btCmd
 		}
 	case "d":
 		if len(bt.Subtasks) > 0 && m.detailCursor < len(bt.Subtasks) {
@@ -537,6 +524,11 @@ func (m Model) updateBaseTaskDetail(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "x":
 		return m, m.toggleBaseTaskEstado(bt)
 	case "t":
+		if len(bt.Subtasks) > 0 && m.detailCursor < len(bt.Subtasks) {
+			return m, m.sendBaseSubtaskToToday(bt, bt.Subtasks[m.detailCursor])
+		}
+		return m, m.sendBaseTaskToToday(bt)
+	case "T":
 		return m, m.sendBaseTaskToToday(bt)
 	case "n":
 		ta := textarea.New()
@@ -676,6 +668,104 @@ func (m Model) updateAddBaseSubtask(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
 	return m, cmd
+}
+
+func (m *Model) setBaseSubtaskDone(bt markdown.BaseTask, sub markdown.TaskItem, nextDone bool) tea.Cmd {
+	op := markdown.Op{
+		Kind:   markdown.OpToggle,
+		Target: sub.Ref(),
+		Done:   nextDone,
+	}
+	origRaw := bt.RawContent
+	origSHA := bt.SHA
+	doc := markdown.Parse(origRaw)
+	doc.ApplyOps([]markdown.Op{op})
+	nextRaw := doc.Serialize()
+	m.baseTasks[bt.Path] = markdown.ParseBaseTask(bt.Path, origSHA, nextRaw)
+
+	if m.client == nil {
+		return nil
+	}
+	m.syncing = true
+	m.statusErr = ""
+	m.statusInfo = "Guardando subtarea..."
+	toast := "✓ Subtarea actualizada"
+	if nextDone {
+		toast = fmt.Sprintf("✓ Subtarea de %s completada", bt.Name)
+	}
+	return m.syncBaseTaskSubtaskOpsCmd(bt.Path, origRaw, origSHA, []markdown.Op{op}, fmt.Sprintf("todo(Tareas): toggle subtask in %s", bt.Name), toast)
+}
+
+func (m Model) findLinkedBaseSubtask(taskText string) (*markdown.BaseTask, *markdown.TaskItem) {
+	parentName, subText, ok := markdown.ParseLinkedSubtask(taskText)
+	if !ok {
+		return nil, nil
+	}
+	for _, bt := range m.baseTasks {
+		if !strings.EqualFold(bt.Name, parentName) {
+			continue
+		}
+		cpBT := bt
+		for _, sub := range bt.Subtasks {
+			if strings.EqualFold(strings.TrimSpace(sub.Text), subText) {
+				cpSub := sub
+				return &cpBT, &cpSub
+			}
+		}
+		return &cpBT, nil
+	}
+	return nil, nil
+}
+
+func (m *Model) syncLinkedSubtaskInTodo(baseTaskName, subtaskText string, nextDone bool) tea.Cmd {
+	if m.docs[docTodo] == nil || m.docs[docTodo].doc == nil {
+		return nil
+	}
+	for _, item := range m.docs[docTodo].doc.Tasks() {
+		pName, sText, ok := markdown.ParseLinkedSubtask(item.Text)
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(pName, baseTaskName) && strings.EqualFold(sText, strings.TrimSpace(subtaskText)) && item.Done != nextDone {
+			return m.queueOp(docTodo, markdown.Op{
+				Kind:   markdown.OpToggle,
+				Target: item.Ref(),
+				Done:   nextDone,
+			}, "", "")
+		}
+	}
+	return nil
+}
+
+func (m *Model) sendBaseSubtaskToToday(bt markdown.BaseTask, sub markdown.TaskItem) tea.Cmd {
+	hoySec := "Hoy"
+	for _, sec := range m.docs[docTodo].doc.Sections() {
+		if !markdown.IsProximamenteSection(sec) {
+			hoySec = sec
+			break
+		}
+	}
+
+	formatted := markdown.FormatLinkedSubtask(bt.Name, sub.Text)
+	for _, existing := range m.docs[docTodo].doc.Tasks() {
+		if !strings.EqualFold(existing.Section, hoySec) {
+			continue
+		}
+		if pName, sText, ok := markdown.ParseLinkedSubtask(existing.Text); ok &&
+			strings.EqualFold(pName, bt.Name) &&
+			strings.EqualFold(sText, strings.TrimSpace(sub.Text)) {
+			m.statusInfo = fmt.Sprintf("Ya está en %s: %s", hoySec, sub.Text)
+			return nil
+		}
+	}
+
+	toast := fmt.Sprintf("→ subtarea %q añadida a %s", sub.Text, hoySec)
+	return m.queueOp(docTodo, markdown.Op{
+		Kind:    markdown.OpAdd,
+		Target:  markdown.TaskRef{Section: hoySec},
+		NewText: formatted,
+		Done:    sub.Done,
+	}, "", toast)
 }
 
 func (m Model) findLinkedBaseTask(taskText string) *markdown.BaseTask {
@@ -1073,6 +1163,10 @@ func (m Model) viewBaseTaskDetail() string {
 		b.WriteString(okStyle.Render("● "+m.statusInfo+" "+m.lastSynced.Format("15:04:05")) + "\n")
 	}
 
-	b.WriteString(mutedStyle.Render("j/k subtareas · space marcar · s +sub · d borrar sub · n editar nota · x marcar · t →Hoy · e props · esc volver"))
+	if len(bt.Subtasks) > 0 {
+		b.WriteString(mutedStyle.Render("j/k subtareas · space marcar · t sub→Hoy · T tarea→Hoy · s +sub · d borrar sub · n nota · x estado · e props · esc volver"))
+	} else {
+		b.WriteString(mutedStyle.Render("s +sub · n editar nota · x marcar · t →Hoy · e props · esc volver"))
+	}
 	return "\n" + b.String() + "\n"
 }

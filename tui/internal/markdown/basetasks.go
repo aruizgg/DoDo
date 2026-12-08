@@ -503,3 +503,27 @@ func SortBaseTasks(tasks []BaseTask) {
 		return strings.ToLower(tasks[i].Name) < strings.ToLower(tasks[j].Name)
 	})
 }
+
+var linkedSubtaskRe = regexp.MustCompile(`^\[\[([^\]|]+)(?:\|[^\]]+)?\]\]\s*(?:·|—|-|:)\s*(.+)$`)
+
+// FormatLinkedSubtask formats a BaseTask subtask for inclusion in _ToDo.md
+// while preserving an Obsidian wikilink back to the parent BaseTask note.
+func FormatLinkedSubtask(baseTaskName, subtaskText string) string {
+	return fmt.Sprintf("[[%s]] · %s", strings.TrimSpace(baseTaskName), strings.TrimSpace(subtaskText))
+}
+
+// ParseLinkedSubtask extracts (parentBaseTaskName, subtaskText, true) from a
+// _ToDo.md task formatted as "[[Parent Task]] · Subtask text".
+func ParseLinkedSubtask(rawText string) (string, string, bool) {
+	clean := strings.TrimSpace(CleanTaskTitle(rawText))
+	m := linkedSubtaskRe.FindStringSubmatch(clean)
+	if len(m) != 3 {
+		return "", "", false
+	}
+	parent := strings.TrimSpace(m[1])
+	sub := strings.TrimSpace(m[2])
+	if parent == "" || sub == "" {
+		return "", "", false
+	}
+	return parent, sub, true
+}

@@ -16,8 +16,10 @@ import { SettingsModal } from './components/SettingsModal';
 import { SwipeableRow } from './components/SwipeableRow';
 import {
   formatCountdown,
+  formatLinkedSubtask,
   isUpcomingWithin7Days,
   parseBaseTask,
+  parseLinkedSubtask,
   sortBaseTasks,
   updateBaseTaskFrontmatter,
   updateBaseTaskNotes,
@@ -603,13 +605,22 @@ export function App() {
       done: nextDone,
     });
     if (docKey === 'todo') {
-      const linked = findLinkedBaseTask(task.text);
-      if (linked && linked.estado !== nextDone) {
-        void mutateBaseTaskFrontmatter(
-          linked,
-          { estado: nextDone },
-          `todo(${linked.name}.md): ${nextDone ? 'complete' : 'reopen'}`
-        );
+      const linkedSub = findLinkedBaseSubtask(task.text);
+      if (linkedSub?.subtask) {
+        if (linkedSub.subtask.done !== nextDone) {
+          void mutateBaseTaskSubtasks(linkedSub.task, [
+            { kind: 'toggle', target: taskToRef(linkedSub.subtask), done: nextDone },
+          ]);
+        }
+      } else {
+        const linked = findLinkedBaseTask(task.text);
+        if (linked && linked.estado !== nextDone) {
+          void mutateBaseTaskFrontmatter(
+            linked,
+            { estado: nextDone },
+            `todo(${linked.name}.md): ${nextDone ? 'complete' : 'reopen'}`
+          );
+        }
       }
     }
   };
@@ -837,11 +848,60 @@ export function App() {
 
   const handleToggleBaseSubtask = useCallback(
     (task: BaseTask, subtask: TaskItem) => {
+      const nextDone = !subtask.done;
       void mutateBaseTaskSubtasks(task, [
-        { kind: 'toggle', target: taskToRef(subtask), done: !subtask.done },
+        { kind: 'toggle', target: taskToRef(subtask), done: nextDone },
       ]);
+      const matchingTodo = todoDoc.tasks().find((t) => {
+        const parsed = parseLinkedSubtask(t.text);
+        return (
+          parsed &&
+          parsed.parentName.toLowerCase() === task.name.toLowerCase() &&
+          parsed.subtaskText.toLowerCase() === subtask.text.trim().toLowerCase() &&
+          t.done !== nextDone
+        );
+      });
+      if (matchingTodo) {
+        enqueueOp('todo', {
+          kind: 'toggle',
+          target: taskToRef(matchingTodo),
+          done: nextDone,
+        });
+      }
     },
-    [mutateBaseTaskSubtasks]
+    [enqueueOp, mutateBaseTaskSubtasks, todoDoc]
+  );
+
+  const isSubtaskInToday = useCallback(
+    (task: BaseTask, subtask: TaskItem): boolean => {
+      return todoDoc.tasks().some((t) => {
+        if (t.section.toLowerCase() !== hoySectionName.toLowerCase()) return false;
+        const parsed = parseLinkedSubtask(t.text);
+        return (
+          parsed !== null &&
+          parsed.parentName.toLowerCase() === task.name.toLowerCase() &&
+          parsed.subtaskText.toLowerCase() === subtask.text.trim().toLowerCase()
+        );
+      });
+    },
+    [hoySectionName, todoDoc]
+  );
+
+  const handleSendSubtaskToToday = useCallback(
+    (task: BaseTask, subtask: TaskItem) => {
+      if (isSubtaskInToday(task, subtask)) {
+        showToast(`Ya está en ${hoySectionName}`);
+        return;
+      }
+      enqueueOp('todo', {
+        kind: 'add',
+        target: { section: hoySectionName, text: '', occurrence: 0 },
+        newText: formatLinkedSubtask(task.name, subtask.text),
+        done: subtask.done,
+      });
+      showToast(`→ subtarea añadida a ${hoySectionName}`);
+    },
+    [enqueueOp, hoySectionName, isSubtaskInToday, showToast]
   );
 
   const handleAddBaseSubtask = useCallback(
@@ -912,6 +972,20 @@ export function App() {
       }
     },
     [cfg, showToast, updateBaseTaskCacheEntry]
+  );
+
+  const findLinkedBaseSubtask = useCallback(
+    (rawText: string): { task: BaseTask; subtask?: TaskItem; subtaskText: string } | undefined => {
+      const parsed = parseLinkedSubtask(rawText);
+      if (!parsed) return undefined;
+      const parentLower = parsed.parentName.toLowerCase();
+      const bt = baseTasks.find((t) => t.name.toLowerCase() === parentLower);
+      if (!bt) return undefined;
+      const subLower = parsed.subtaskText.toLowerCase();
+      const subtask = bt.subtasks.find((s) => s.text.trim().toLowerCase() === subLower);
+      return { task: bt, subtask, subtaskText: parsed.subtaskText };
+    },
+    [baseTasks]
   );
 
   const findLinkedBaseTask = useCallback(
@@ -1408,8 +1482,11 @@ export function App() {
                         const display = parseTaskDisplay(task.text, task.done);
 
                         const isTodoTopLevel = group.docKey === 'todo' && indentLevel === 0;
+                        const linkedSubInfo =
+                          group.docKey === 'todo' ? findLinkedBaseSubtask(task.text) : undefined;
                         const linkedBaseTask =
-                          group.docKey === 'todo' ? findLinkedBaseTask(task.text) : undefined;
+                          linkedSubInfo?.task ??
+                          (group.docKey === 'todo' ? findLinkedBaseTask(task.text) : undefined);
 
                         return (
                           <SwipeableRow
@@ -1576,29 +1653,42 @@ export function App() {
                                     className={`text-[13px] leading-snug break-words ${
                                       task.done
                                         ? 'text-[#565f89] line-through'
-                                        : linkedBaseTask
-                                          ? 'font-bold text-[#ff9e64]'
-                                          : 'text-[#c0caf5]'
+                                        : linkedSubInfo
+                                          ? 'text-[#c0caf5]'
+                                          : linkedBaseTask
+                                            ? 'font-bold text-[#ff9e64]'
+                                            : 'text-[#c0caf5]'
                                     }`}
                                   >
-                                    {linkedBaseTask && !task.done && (
-                                      <span className="mr-1.5 text-[#ff9e64]">◆</span>
-                                    )}
-                                    {display.segments.map((seg, i) =>
-                                      seg.bold ? (
-                                        <strong
-                                          key={i}
-                                          className={
-                                            task.done
-                                              ? 'font-semibold text-[#565f89]'
-                                              : 'font-bold text-[#e2e8f0]'
-                                          }
-                                        >
-                                          {seg.text}
-                                        </strong>
-                                      ) : (
-                                        <span key={i}>{seg.text}</span>
-                                      )
+                                    {linkedSubInfo ? (
+                                      <>
+                                        <span>{linkedSubInfo.subtaskText}</span>
+                                        <span className="ml-1.5 inline-block border border-[#ff9e64]/35 bg-[#ff9e64]/10 px-1 py-0.2 text-[10px] font-normal text-[#ff9e64] no-underline">
+                                          ◆ {linkedSubInfo.task.name}
+                                        </span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        {linkedBaseTask && !task.done && (
+                                          <span className="mr-1.5 text-[#ff9e64]">◆</span>
+                                        )}
+                                        {display.segments.map((seg, i) =>
+                                          seg.bold ? (
+                                            <strong
+                                              key={i}
+                                              className={
+                                                task.done
+                                                  ? 'font-semibold text-[#565f89]'
+                                                  : 'font-bold text-[#e2e8f0]'
+                                              }
+                                            >
+                                              {seg.text}
+                                            </strong>
+                                          ) : (
+                                            <span key={i}>{seg.text}</span>
+                                          )
+                                        )}
+                                      </>
                                     )}
                                   </div>
 
@@ -1739,6 +1829,8 @@ export function App() {
           onAddSubtask={handleAddBaseSubtask}
           onDeleteSubtask={handleDeleteBaseSubtask}
           onUpdateNotes={handleUpdateBaseTaskNotes}
+          onSendSubtaskToToday={handleSendSubtaskToToday}
+          isSubtaskInToday={isSubtaskInToday}
         />
       )}
 

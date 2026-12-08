@@ -365,3 +365,23 @@ export function sortBaseTasks(tasks: BaseTask[]): BaseTask[] {
     return a.name.localeCompare(b.name, 'es', { sensitivity: 'base' });
   });
 }
+
+const LINKED_SUBTASK_RE = /^\[\[([^\]|]+)(?:\|[^\]]+)?\]\]\s*(?:·|—|-|:)\s*(.+)$/;
+
+export function formatLinkedSubtask(baseTaskName: string, subtaskText: string): string {
+  return `[[${baseTaskName.trim()}]] · ${subtaskText.trim()}`;
+}
+
+export function parseLinkedSubtask(
+  rawText: string
+): { parentName: string; subtaskText: string } | null {
+  const clean = rawText
+    .replace(/\s+@(?:w:[^\s]+|m:[^\s]+|y:[^\s]+|every:[^\s]+|\d{4}-\d{2}-\d{2})/gi, '')
+    .trim();
+  const m = LINKED_SUBTASK_RE.exec(clean);
+  if (!m) return null;
+  const parentName = m[1].trim();
+  const subtaskText = m[2].trim();
+  if (!parentName || !subtaskText) return null;
+  return { parentName, subtaskText };
+}

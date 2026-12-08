@@ -12,6 +12,8 @@ interface BaseTaskModalProps {
   onAddSubtask: (task: BaseTask, text: string) => void;
   onDeleteSubtask: (task: BaseTask, subtask: TaskItem) => void;
   onUpdateNotes: (task: BaseTask, newNotes: string) => void;
+  onSendSubtaskToToday?: (task: BaseTask, subtask: TaskItem) => void;
+  isSubtaskInToday?: (task: BaseTask, subtask: TaskItem) => boolean;
 }
 
 export function BaseTaskModal({
@@ -23,6 +25,8 @@ export function BaseTaskModal({
   onAddSubtask,
   onDeleteSubtask,
   onUpdateNotes,
+  onSendSubtaskToToday,
+  isSubtaskInToday,
 }: BaseTaskModalProps) {
   const [newSubtask, setNewSubtask] = useState('');
   const [editingNotes, setEditingNotes] = useState(false);
@@ -203,6 +207,21 @@ export function BaseTaskModal({
                     >
                       {st.text}
                     </button>
+                    {onSendSubtaskToToday &&
+                      (isSubtaskInToday?.(task, st) ? (
+                        <span className="shrink-0 border border-[#e0af68]/30 bg-[#e0af68]/10 px-1.5 py-0.5 text-[9px] text-[#e0af68]">
+                          en Hoy
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onSendSubtaskToToday(task, st)}
+                          className="shrink-0 border border-[#e0af68]/40 bg-[#e0af68]/10 px-1.5 py-0.5 text-[9px] font-semibold text-[#e0af68] active:bg-[#e0af68] active:text-[#0f111a]"
+                          aria-label="Añadir subtarea a Hoy"
+                        >
+                          +Hoy
+                        </button>
+                      ))}
                     <button
                       type="button"
                       onClick={() => onDeleteSubtask(task, st)}

@@ -3,8 +3,10 @@ import {
   createBaseTaskContent,
   daysUntilDate,
   formatCountdown,
+  formatLinkedSubtask,
   isUpcomingWithin7Days,
   parseBaseTask,
+  parseLinkedSubtask,
   sortBaseTasks,
   updateBaseTaskFrontmatter,
 } from './baseTasks';
@@ -244,5 +246,17 @@ describe('sortBaseTasks', () => {
       'Sin Fecha A',
       'Sin Fecha B',
     ]);
+  });
+});
+
+describe('linked subtasks', () => {
+  it('formats and parses linked BaseTask subtasks cleanly', () => {
+    const formatted = formatLinkedSubtask('Presentación Metaheurística 3', 'Hacer diapositivas');
+    expect(formatted).toBe('[[Presentación Metaheurística 3]] · Hacer diapositivas');
+    expect(parseLinkedSubtask(formatted)).toEqual({
+      parentName: 'Presentación Metaheurística 3',
+      subtaskText: 'Hacer diapositivas',
+    });
+    expect(parseLinkedSubtask('[[Presentación Metaheurística 3]]')).toBeNull();
   });
 });

@@ -1159,7 +1159,12 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				Done:   nextDone,
 			}, "", "")
 			if row.key == docTodo {
-				if linked := m.findLinkedBaseTask(row.item.Text); linked != nil && linked.Estado != nextDone {
+				if linkedBT, linkedSub := m.findLinkedBaseSubtask(row.item.Text); linkedBT != nil && linkedSub != nil {
+					if linkedSub.Done != nextDone {
+						btCmd := m.setBaseSubtaskDone(*linkedBT, *linkedSub, nextDone)
+						return m, tea.Batch(todoCmd, btCmd)
+					}
+				} else if linked := m.findLinkedBaseTask(row.item.Text); linked != nil && linked.Estado != nextDone {
 					btCmd := m.setBaseTaskEstado(*linked, nextDone)
 					return m, tea.Batch(todoCmd, btCmd)
 				}
@@ -1236,6 +1241,20 @@ func (m Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if row.key == docTodo {
+				if linkedBT, linkedSub := m.findLinkedBaseSubtask(row.item.Text); linkedBT != nil {
+					m.detailPath = linkedBT.Path
+					m.detailCursor = 0
+					if linkedSub != nil {
+						for idx, s := range linkedBT.Subtasks {
+							if s.LineIndex == linkedSub.LineIndex {
+								m.detailCursor = idx
+								break
+							}
+						}
+					}
+					m.mode = modeBaseTaskDetail
+					return m, nil
+				}
 				if linked := m.findLinkedBaseTask(row.item.Text); linked != nil {
 					m.detailPath = linked.Path
 					m.detailCursor = 0
@@ -1793,23 +1812,43 @@ func (m Model) View() string {
 			}
 
 			var linkedBT *markdown.BaseTask
+			var linkedSubText string
 			if r.key == docTodo {
-				linkedBT = m.findLinkedBaseTask(r.item.Text)
+				if pBT, _ := m.findLinkedBaseSubtask(r.item.Text); pBT != nil {
+					linkedBT = pBT
+					_, linkedSubText, _ = markdown.ParseLinkedSubtask(r.item.Text)
+				} else {
+					linkedBT = m.findLinkedBaseTask(r.item.Text)
+				}
 			}
 
 			content := formatTaskDisplay(r.item.Text, r.item.Done, today)
 			linkedBadge := ""
 			if linkedBT != nil {
-				if !r.item.Done {
-					content = lipgloss.NewStyle().Foreground(colorOrange).Bold(true).Render("◆ " + markdown.CleanTaskTitle(r.item.Text))
+				if linkedSubText != "" {
+					if r.item.Done {
+						content = doneStyle.Render(linkedSubText)
+					} else {
+						content = normalStyle.Render(linkedSubText)
+					}
+					linkedBadge = " " + lipgloss.NewStyle().Foreground(colorOrange).Render("◆ "+linkedBT.Name) +
+						" " + mutedStyle.Render("[z nota]")
+				} else {
+					if !r.item.Done {
+						content = lipgloss.NewStyle().Foreground(colorOrange).Bold(true).Render("◆ " + markdown.CleanTaskTitle(r.item.Text))
+					}
+					linkedBadge = " " + lipgloss.NewStyle().Foreground(colorOrange).Render("[z nota]")
 				}
-				linkedBadge = " " + lipgloss.NewStyle().Foreground(colorOrange).Render("[z nota]")
 			}
 
 			if i == m.cursor {
 				titleTxt := markdown.CleanTaskTitle(r.item.Text)
 				if linkedBT != nil {
-					titleTxt = "◆ " + titleTxt + " [z nota]"
+					if linkedSubText != "" {
+						titleTxt = linkedSubText + " ◆ " + linkedBT.Name + " [z nota]"
+					} else {
+						titleTxt = "◆ " + titleTxt + " [z nota]"
+					}
 				}
 				raw := fmt.Sprintf("▶ %s%s %s", strings.Repeat(" ", indentSpaces), box, titleTxt)
 				if r.childTotal > 0 {
