@@ -5,24 +5,16 @@ import {
   EyeOff,
   Pencil,
   RefreshCw,
-  RotateCcw,
   Search,
   Settings,
   Trash2,
   X,
 } from 'lucide-react';
+import { BaseTaskModal } from './components/BaseTaskModal';
+import { CalendarView } from './components/CalendarView';
 import { SettingsModal } from './components/SettingsModal';
 import { SwipeableRow } from './components/SwipeableRow';
-import { TareasView } from './components/TareasView';
-import { CalendarView } from './components/CalendarView';
 import {
-  defaultRecurrenceDraft,
-  draftToCompactRule,
-  RecurrencePicker,
-  type RecurrenceDraft,
-} from './components/RecurrencePicker';
-import {
-  createBaseTaskContent,
   formatCountdown,
   isUpcomingWithin7Days,
   parseBaseTask,
@@ -43,10 +35,8 @@ import {
 } from './lib/github';
 import { MarkdownDocument, taskToRef, type TaskItem, type TaskOp } from './lib/markdown';
 import {
-  buildCompactRecurringTask,
   deriveSiblingPath,
   extractDueDate,
-  extractRecurrenceRule,
   getLastResetDate,
   isTaskDueOrOverdue,
   rescheduleTaskText,
@@ -74,15 +64,7 @@ import {
 import { parseTaskDisplay } from './lib/taskDisplay';
 
 type SyncState = 'idle' | 'syncing' | 'synced' | 'offline' | 'error';
-type ActiveTab =
-  | 'hoy'
-  | 'proximamente'
-  | 'tareas'
-  | 'calendario'
-  | 'rutinas'
-  | 'recurrentes'
-  | 'todo'
-  | 'log';
+type ActiveTab = 'hoy' | 'calendario';
 type EditableDocKey = 'todo' | 'routines' | 'recurring';
 
 const BASE_TASKS_DIR = 'Archivos/Tareas';
@@ -124,7 +106,7 @@ export function App() {
   const [cache, setCache] = useState<MultiCache>(() => loadMultiCache());
   const [queues, setQueues] = useState<MultiQueue>(() => loadMultiQueue());
   const [baseTasksCache, setBaseTasksCache] = useState<BaseTasksCache>(() => loadBaseTasksCache());
-  const [expandedBaseTaskPath, setExpandedBaseTaskPath] = useState<string | null>(null);
+  const [openBaseTaskPath, setOpenBaseTaskPath] = useState<string | null>(null);
 
   const [syncState, setSyncState] = useState<SyncState>('idle');
   const [syncError, setSyncError] = useState<string>('');
@@ -139,17 +121,15 @@ export function App() {
   const [showSearch, setShowSearch] = useState<boolean>(false);
 
   const [newTaskText, setNewTaskText] = useState<string>('');
-  const [newTargetDoc, setNewTargetDoc] = useState<EditableDocKey>('todo');
-  const [newTargetSection, setNewTargetSection] = useState<string>('');
-  const [recurDraft, setRecurDraft] = useState<RecurrenceDraft>(() => defaultRecurrenceDraft());
-
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [editingText, setEditingText] = useState<string>('');
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+
   const [pullDistance, setPullDistance] = useState<number>(0);
   const pullStartYRef = useRef<number | null>(null);
   const pullStartXRef = useRef<number>(0);
   const pullVibratedRef = useRef<boolean>(false);
+
   const [subtaskParent, setSubtaskParent] = useState<{
     docKey: EditableDocKey;
     parent: TaskItem;
@@ -164,15 +144,15 @@ export function App() {
     recurring: undefined,
     log: undefined,
   });
+  const baseTasksDirEtagRef = useRef<string | undefined>(undefined);
   const debounceTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const pendingRecurringRef = useRef<PendingRecurringCompletion | null>(null);
   const pendingRecurringTimerRef = useRef<number | null>(null);
+  const pendingRecurringRef = useRef<PendingRecurringCompletion | null>(null);
 
   const cacheRef = useRef<MultiCache>(cache);
   const queuesRef = useRef<MultiQueue>(queues);
   const baseTasksCacheRef = useRef<BaseTasksCache>(baseTasksCache);
-  const baseTasksDirEtagRef = useRef<string | undefined>(undefined);
   cacheRef.current = cache;
   queuesRef.current = queues;
   baseTasksCacheRef.current = baseTasksCache;
@@ -193,7 +173,6 @@ export function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(''), 3200);
   }, []);
 
-  // Derived optimistic documents
   const todoDoc = useMemo(() => {
     const d = MarkdownDocument.parse(cache.todo.content);
     if (queues.todo.length > 0) d.applyOps(queues.todo);
@@ -225,66 +204,72 @@ export function App() {
 
   const updateBaseTaskCacheEntry = useCallback((path: string, content: string, sha: string) => {
     setBaseTasksCache((prev) => {
-      const next: BaseTasksCache = {
-        ...prev,
-        [path]: { content, sha },
-      };
+      const next: BaseTasksCache = { ...prev, [path]: { content, sha } };
       saveBaseTasksCache(next);
       return next;
     });
   }, []);
 
-  const syncBaseTasks = useCallback(async (activeCfg: GitHubConfig, useEtag: boolean) => {
-    const res = await listDirectory(
-      activeCfg,
-      BASE_TASKS_DIR,
-      useEtag ? baseTasksDirEtagRef.current : undefined
-    );
-    if (res.status === 'not_modified') return;
-    if (res.status === 'not_found') {
-      baseTasksDirEtagRef.current = undefined;
-      if (Object.keys(baseTasksCacheRef.current).length > 0) {
-        setBaseTasksCache({});
-        saveBaseTasksCache({});
+  const syncBaseTasksDirectory = useCallback(
+    async (activeCfg: GitHubConfig, useEtag: boolean) => {
+      const res = await listDirectory(
+        activeCfg,
+        BASE_TASKS_DIR,
+        useEtag ? baseTasksDirEtagRef.current : undefined
+      );
+      if (res.status === 'not_modified') return;
+      if (res.status === 'not_found') {
+        baseTasksDirEtagRef.current = undefined;
+        if (Object.keys(baseTasksCacheRef.current).length > 0) {
+          setBaseTasksCache({});
+          saveBaseTasksCache({});
+        }
+        return;
       }
-      return;
-    }
 
-    baseTasksDirEtagRef.current = res.etag;
-    const mdEntries = res.entries.filter(
-      (e) => e.type === 'file' && e.name.toLowerCase().endsWith('.md')
-    );
-    const current = baseTasksCacheRef.current;
-    const livePaths = new Set(mdEntries.map((e) => e.path));
-    const toFetch = mdEntries.filter((e) => !current[e.path] || current[e.path].sha !== e.sha);
-    const hasRemovals = Object.keys(current).some((p) => !livePaths.has(p));
+      baseTasksDirEtagRef.current = res.etag;
+      const mdEntries = res.entries.filter(
+        (e) => e.type === 'file' && e.name.toLowerCase().endsWith('.md')
+      );
+      const current = baseTasksCacheRef.current;
+      const validPaths = new Set(mdEntries.map((e) => e.path));
+      const nextCache: BaseTasksCache = {};
 
-    if (toFetch.length === 0 && !hasRemovals) return;
-
-    const fetched = await Promise.all(
-      toFetch.map(async (entry) => {
-        const fileRes = await fetchFile(activeCfg, entry.path);
-        return { path: entry.path, fileRes };
-      })
-    );
-
-    const next: BaseTasksCache = {};
-    for (const entry of mdEntries) {
-      const existing = current[entry.path];
-      if (existing && existing.sha === entry.sha) {
-        next[entry.path] = existing;
+      for (const [p, entry] of Object.entries(current)) {
+        if (validPaths.has(p)) {
+          nextCache[p] = entry;
+        }
       }
-    }
-    for (const { path, fileRes } of fetched) {
-      if (fileRes.status === 'ok') {
-        next[path] = { content: fileRes.file.content, sha: fileRes.file.sha };
-      }
-    }
-    setBaseTasksCache(next);
-    saveBaseTasksCache(next);
-  }, []);
 
-  // Auto-reset `_Rutinas.md` once per new calendar day and log previous day's summary
+      const toFetch = mdEntries.filter((e) => current[e.path]?.sha !== e.sha);
+      const BATCH_SIZE = 6;
+      for (let i = 0; i < toFetch.length; i += BATCH_SIZE) {
+        const batch = toFetch.slice(i, i + BATCH_SIZE);
+        const fetched = await Promise.all(
+          batch.map(async (entry) => ({
+            entry,
+            fileRes: await fetchFile(activeCfg, entry.path),
+          }))
+        );
+        for (const { entry, fileRes } of fetched) {
+          if (fileRes.status === 'ok') {
+            nextCache[entry.path] = {
+              content: fileRes.file.content,
+              sha: fileRes.file.sha,
+            };
+          }
+        }
+      }
+
+      const removedCount = Object.keys(current).length - Object.keys(nextCache).length;
+      if (toFetch.length > 0 || removedCount !== 0) {
+        setBaseTasksCache(nextCache);
+        saveBaseTasksCache(nextCache);
+      }
+    },
+    []
+  );
+
   const checkDailyRoutineReset = useCallback(
     async (activeCfg: GitHubConfig, content: string, sha: string) => {
       if (!content.trim() || !sha) return;
@@ -292,7 +277,6 @@ export function App() {
       const lastReset = getLastResetDate(content);
 
       if (!lastReset) {
-        // First time: stamp today's date in frontmatter without wiping checkboxes
         const stamped = setLastResetDate(content, today);
         try {
           const newSha = await upsertFile(
@@ -335,7 +319,7 @@ export function App() {
           }
           showToast(`↻ Rutinas reseteadas para ${today}`);
         } catch {
-          // If 409, another device already reset it today — next poll picks it up cleanly
+          // ignore concurrent reset
         }
       }
     },
@@ -355,7 +339,6 @@ export function App() {
       setSyncError('');
 
       try {
-        // 1. Flush any queued writes per editable file
         const editableKeys: EditableDocKey[] = ['todo', 'routines', 'recurring'];
         for (const key of editableKeys) {
           const ops = [...queuesRef.current[key]];
@@ -387,7 +370,6 @@ export function App() {
           }
         }
 
-        // 2. Fetch latest versions of all 4 files + Archivos/Tareas directory in parallel
         const allKeys: DocKey[] = ['todo', 'routines', 'recurring', 'log'];
         const [results] = await Promise.all([
           Promise.all(
@@ -396,7 +378,7 @@ export function App() {
               res: await fetchFile(activeCfg, paths[key]),
             }))
           ),
-          syncBaseTasks(activeCfg, false),
+          syncBaseTasksDirectory(activeCfg, false),
         ]);
 
         let routinesToCheck: { content: string; sha: string } | null = null;
@@ -425,7 +407,7 @@ export function App() {
         syncInFlightRef.current = false;
       }
     },
-    [cfg, checkDailyRoutineReset, paths, syncBaseTasks, updateCacheEntry]
+    [cfg, checkDailyRoutineReset, paths, syncBaseTasksDirectory, updateCacheEntry]
   );
 
   useEffect(() => {
@@ -434,7 +416,6 @@ export function App() {
     }
   }, [cfg, flushAll]);
 
-  // 5-second silent background ETag polling across all files
   useEffect(() => {
     const onOnline = () => {
       setIsOnline(true);
@@ -483,7 +464,7 @@ export function App() {
               }
             }
           }),
-          syncBaseTasks(cfg, true),
+          syncBaseTasksDirectory(cfg, true),
         ]);
       } catch {
         // Silent background poll
@@ -501,7 +482,7 @@ export function App() {
       window.removeEventListener('offline', onOffline);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [cfg, checkDailyRoutineReset, flushAll, paths, syncBaseTasks, updateCacheEntry]);
+  }, [cfg, checkDailyRoutineReset, flushAll, paths, syncBaseTasksDirectory, updateCacheEntry]);
 
   const enqueueOp = useCallback(
     (docKey: EditableDocKey, op: TaskOp) => {
@@ -571,20 +552,12 @@ export function App() {
     };
   }, []);
 
-  // Toggling a task:
-  // - In `_Recurrentes.md`:
-  //   - Due/overdue: stages a 3-second undoable reschedule + `_Log.md` write
-  //   - Already in schedule (`dueDate > today`): reverts due date back to today
-  // - In `_ToDo.md` / `_Rutinas.md`: normal toggle
   const handleToggle = (docKey: EditableDocKey, task: TaskItem) => {
-    if (docKey === 'recurring' && !task.done) {
+    if (docKey === 'recurring') {
       const today = todayIso();
       const taskKey = `${task.section}:${task.text}:${task.occurrence}`;
 
-      if (pendingRecurringRef.current?.taskKey === taskKey) {
-        return;
-      }
-
+      if (pendingRecurringRef.current?.taskKey === taskKey) return;
       if (pendingRecurringRef.current) {
         commitPendingRecurring(pendingRecurringRef.current);
       }
@@ -640,42 +613,6 @@ export function App() {
     [todoDoc]
   );
 
-  // Sync quick-add target doc & section with active tab
-  useEffect(() => {
-    if (activeTab === 'rutinas') {
-      setNewTargetDoc('routines');
-    } else if (activeTab === 'recurrentes') {
-      setNewTargetDoc('recurring');
-    } else if (activeTab === 'proximamente') {
-      setNewTargetDoc('todo');
-      setNewTargetSection(proximamenteSectionName);
-    } else if (activeTab === 'todo' || activeTab === 'hoy') {
-      setNewTargetDoc('todo');
-    }
-  }, [activeTab, proximamenteSectionName]);
-
-  const targetSections = useMemo(() => {
-    if (newTargetDoc === 'routines') return routinesDoc.sections();
-    if (newTargetDoc === 'recurring') return recurringDoc.sections();
-    const secs = todoDoc.sections();
-    if (activeTab === 'proximamente' && !secs.some((s) => isProximamenteSection(s))) {
-      return [...secs, 'Próximamente'];
-    }
-    return secs;
-  }, [activeTab, newTargetDoc, routinesDoc, recurringDoc, todoDoc]);
-
-  useEffect(() => {
-    if (targetSections.length > 0 && !targetSections.includes(newTargetSection)) {
-      if (activeTab === 'proximamente' && newTargetDoc === 'todo') {
-        setNewTargetSection(proximamenteSectionName);
-      } else {
-        setNewTargetSection(targetSections[0]);
-      }
-    } else if (targetSections.length === 0) {
-      setNewTargetSection('');
-    }
-  }, [activeTab, newTargetDoc, proximamenteSectionName, targetSections, newTargetSection]);
-
   const handleAdd = (e: React.FormEvent) => {
     e.preventDefault();
     const raw = newTaskText.trim();
@@ -689,24 +626,16 @@ export function App() {
         newText: raw,
         done: false,
       });
-      // Ensure parent is expanded so the new subtask is immediately visible
       const ck = `${subtaskParent.docKey}:${subtaskParent.parent.section}:${subtaskParent.parent.text}:${subtaskParent.parent.occurrence}`;
       setCollapsed((prev) => (prev[ck] ? { ...prev, [ck]: false } : prev));
       setNewTaskText('');
       return;
     }
 
-    let finalText = raw;
-    if (newTargetDoc === 'recurring' && !extractRecurrenceRule(raw)) {
-      const rule = draftToCompactRule(recurDraft);
-      finalText = buildCompactRecurringTask(raw, rule, todayIso());
-    }
-
-    const section = newTargetSection || targetSections[0] || '';
-    enqueueOp(newTargetDoc, {
+    enqueueOp('todo', {
       kind: 'add',
-      target: { section, text: '', occurrence: 0 },
-      newText: finalText,
+      target: { section: hoySectionName, text: '', occurrence: 0 },
+      newText: raw,
       done: false,
     });
     setNewTaskText('');
@@ -722,11 +651,7 @@ export function App() {
     enqueueOp(docKey, { kind: 'outdent', target: taskToRef(task) });
   };
 
-  const handleMoveOrder = (
-    docKey: EditableDocKey,
-    task: TaskItem,
-    direction: 'up' | 'down'
-  ) => {
+  const handleMoveOrder = (docKey: EditableDocKey, task: TaskItem, direction: 'up' | 'down') => {
     setEditingKey(null);
     enqueueOp(docKey, { kind: 'move_order', target: taskToRef(task), direction });
   };
@@ -738,45 +663,11 @@ export function App() {
       target: taskToRef(task),
       newSection: targetSection,
     });
-    showToast(
-      isProximamenteSection(targetSection) ? '→ movida a Próximamente' : '→ movida a Hoy'
-    );
+    showToast(`→ movida a ${targetSection}`);
   };
 
   const toggleCollapse = (collapseKey: string) => {
     setCollapsed((prev) => ({ ...prev, [collapseKey]: !prev[collapseKey] }));
-  };
-
-  const handleManualResetRoutines = async () => {
-    if (!cache.routines.content.trim()) return;
-    const today = todayIso();
-    const { resetContent, completedNames, totalCount } = resetRoutinesContent(
-      cache.routines.content,
-      today
-    );
-    try {
-      setSyncState('syncing');
-      const newSha = await upsertFile(
-        cfg,
-        paths.routines,
-        resetContent,
-        cache.routines.sha,
-        `todo(_Rutinas.md): manual reset (${today})`
-      );
-      etagsRef.current.routines = undefined;
-      updateCacheEntry('routines', resetContent, newSha);
-      if (completedNames.length > 0) {
-        const entry = `- ${today} | rutinas: ${completedNames.length}/${totalCount} | ${completedNames.join(', ')}`;
-        const logFile = await prependLogEntry(cfg, paths.log, entry);
-        etagsRef.current.log = undefined;
-        updateCacheEntry('log', logFile.content, logFile.sha);
-      }
-      setSyncState('synced');
-      showToast('↻ Rutinas reseteadas y guardadas en _Log.md');
-    } catch (err) {
-      setSyncState('error');
-      setSyncError(err instanceof Error ? err.message : 'Error al resetear');
-    }
   };
 
   const startEdit = (docKey: EditableDocKey, task: TaskItem) => {
@@ -826,6 +717,11 @@ export function App() {
     return sortBaseTasks(parsed);
   }, [baseTasksCache]);
 
+  const openBaseTask = useMemo(
+    () => (openBaseTaskPath ? baseTasks.find((t) => t.path === openBaseTaskPath) || null : null),
+    [baseTasks, openBaseTaskPath]
+  );
+
   const upcomingBaseTasks = useMemo<BaseTask[]>(() => {
     const q = filter.trim().toLowerCase();
     return baseTasks.filter((t) => {
@@ -856,20 +752,19 @@ export function App() {
       setSyncState('syncing');
       setSyncError('');
       try {
-        let curContent = task.rawContent;
-        let curSha = task.sha;
-        const maxAttempts = 4;
-        for (let attempt = 0; attempt < maxAttempts; attempt++) {
-          if (attempt > 0 || !curSha) {
-            const res = await fetchFile(cfg, task.path);
-            if (res.status === 'ok') {
-              curContent = res.file.content;
-              curSha = res.file.sha;
+        let currentContent = task.rawContent;
+        let currentSha = task.sha;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          if (attempt > 0 || !currentSha) {
+            const latest = await fetchFile(cfg, task.path);
+            if (latest.status === 'ok') {
+              currentContent = latest.file.content;
+              currentSha = latest.file.sha;
             }
           }
-          const nextContent = updateBaseTaskFrontmatter(curContent, patch);
+          const nextContent = updateBaseTaskFrontmatter(currentContent, patch);
           try {
-            const newSha = await upsertFile(cfg, task.path, nextContent, curSha, commitMsg);
+            const newSha = await upsertFile(cfg, task.path, nextContent, currentSha, commitMsg);
             baseTasksDirEtagRef.current = undefined;
             updateBaseTaskCacheEntry(task.path, nextContent, newSha);
             setSyncState('synced');
@@ -897,18 +792,6 @@ export function App() {
         { estado: nextEstado },
         `todo(${task.name}.md): ${nextEstado ? 'complete' : 'reopen'}`,
         nextEstado ? `✓ ${task.name} completada` : `○ ${task.name} reabierta`
-      );
-    },
-    [mutateBaseTaskFrontmatter]
-  );
-
-  const handleUpdateBaseTaskProps = useCallback(
-    (task: BaseTask, patch: BaseTaskFrontmatterPatch) => {
-      void mutateBaseTaskFrontmatter(
-        task,
-        patch,
-        `todo(${task.name}.md): update properties`,
-        `✓ ${task.name} actualizada`
       );
     },
     [mutateBaseTaskFrontmatter]
@@ -960,294 +843,14 @@ export function App() {
           done: false,
         },
       ]);
+      showToast('✓ Subtarea añadida');
     },
-    [mutateBaseTaskSubtasks]
-  );
-
-  const handleCreateBaseTask = useCallback(
-    async (opts: { name: string; fecha?: string; categoria?: string; subcategoria?: string }) => {
-      const path = `${BASE_TASKS_DIR}/${opts.name}.md`;
-      const content = createBaseTaskContent(opts);
-      if (!navigator.onLine || !isConfigValid(cfg)) {
-        setSyncState('offline');
-        setSyncError('Necesitas conexión para crear una nota nueva');
-        return;
-      }
-      setSyncState('syncing');
-      setSyncError('');
-      try {
-        const newSha = await upsertFile(
-          cfg,
-          path,
-          content,
-          '',
-          `todo(Tareas): create ${opts.name}.md`
-        );
-        baseTasksDirEtagRef.current = undefined;
-        updateBaseTaskCacheEntry(path, content, newSha);
-        setExpandedBaseTaskPath(path);
-        setSyncState('synced');
-        showToast(`✓ ${opts.name} creada`);
-      } catch (err) {
-        setSyncState(navigator.onLine ? 'error' : 'offline');
-        setSyncError(err instanceof Error ? err.message : 'Error al crear tarea');
-      }
-    },
-    [cfg, showToast, updateBaseTaskCacheEntry]
-  );
-
-  // Build visible groups depending on active tab
-  const displayGroups = useMemo<DisplayGroup[]>(() => {
-    const groups: DisplayGroup[] = [];
-
-    const pushDocSections = (
-      docKey: EditableDocKey,
-      items: TaskItem[],
-      badgeColor: string,
-      fallbackTitle: string
-    ) => {
-      const filtered = filterTasks(items);
-      const map = new Map<string, TaskItem[]>();
-      for (const item of filtered) {
-        const sec = item.section || fallbackTitle;
-        const arr = map.get(sec) || [];
-        arr.push(item);
-        map.set(sec, arr);
-      }
-      for (const [title, secItems] of map.entries()) {
-        groups.push({
-          id: `${docKey}:${title}`,
-          docKey,
-          title,
-          badgeColor,
-          items: secItems,
-        });
-      }
-    };
-
-    if (activeTab === 'hoy') {
-      // 1. Due or overdue recurring tasks (hide any task currently staged for 3s undo)
-      const dueRecurring = recurringDoc.tasks().filter((t) => {
-        if (!isTaskDueOrOverdue(t.text, today)) return false;
-        if (
-          pendingRecurringUndo &&
-          `${t.section}:${t.text}:${t.occurrence}` === pendingRecurringUndo.taskKey
-        ) {
-          return false;
-        }
-        return true;
-      });
-      const filteredDue = filterTasks(dueRecurring);
-      if (filteredDue.length > 0) {
-        groups.push({
-          id: 'recurring:due',
-          docKey: 'recurring',
-          title: 'toca hoy (recurrentes)',
-          badgeColor: 'text-[#bb9af7]',
-          items: filteredDue,
-        });
-      }
-
-      // 2. Daily routines
-      pushDocSections('routines', routinesDoc.tasks(), 'text-[#7dcfff]', 'rutina diaria');
-
-      // 3. ToDo tasks (excluding Próximamente)
-      pushDocSections(
-        'todo',
-        todoDoc.tasks().filter((t) => !isProximamenteSection(t.section)),
-        'text-[#e0af68]',
-        'todo'
-      );
-    } else if (activeTab === 'proximamente') {
-      pushDocSections(
-        'todo',
-        todoDoc.tasks().filter((t) => isProximamenteSection(t.section)),
-        'text-[#e0af68]',
-        'Próximamente'
-      );
-    } else if (activeTab === 'rutinas') {
-      pushDocSections('routines', routinesDoc.tasks(), 'text-[#7dcfff]', 'rutina diaria');
-    } else if (activeTab === 'recurrentes') {
-      const sorted = [...recurringDoc.tasks()].sort((a, b) => {
-        const da = extractDueDate(a.text) || '9999-99-99';
-        const db = extractDueDate(b.text) || '9999-99-99';
-        return da.localeCompare(db);
-      });
-      pushDocSections('recurring', sorted, 'text-[#bb9af7]', 'recurrentes');
-    } else if (activeTab === 'todo') {
-      pushDocSections('todo', todoDoc.tasks(), 'text-[#e0af68]', 'todo');
-    }
-
-    return groups;
-  }, [activeTab, filterTasks, pendingRecurringUndo, recurringDoc, routinesDoc, today, todoDoc]);
-
-  // Metrics for header progress bar
-  const { openCount, doneCount, progressPct } = useMemo(() => {
-    if (activeTab === 'tareas') {
-      const done = baseTasks.filter((t) => t.estado).length;
-      const total = baseTasks.length;
-      return {
-        openCount: total - done,
-        doneCount: done,
-        progressPct: total > 0 ? Math.round((done / total) * 100) : 0,
-      };
-    }
-
-    if (activeTab === 'calendario') {
-      const datedBase = baseTasks.filter((t) => Boolean(t.fechaDate));
-      const datedRecurring = recurringDoc.tasks().filter((t) => Boolean(extractDueDate(t.text)));
-      const datedTodo = todoDoc.tasks().filter((t) => Boolean(extractDueDate(t.text)));
-      const done =
-        datedBase.filter((t) => t.estado).length + datedTodo.filter((t) => t.done).length;
-      const total = datedBase.length + datedRecurring.length + datedTodo.length;
-      return {
-        openCount: total - done,
-        doneCount: done,
-        progressPct: total > 0 ? Math.round((done / total) * 100) : 0,
-      };
-    }
-
-    if (activeTab === 'recurrentes') {
-      const tasks = recurringDoc.tasks();
-      const done = tasks.filter(
-        (t) =>
-          !isTaskDueOrOverdue(t.text, today) ||
-          (pendingRecurringUndo !== null &&
-            `${t.section}:${t.text}:${t.occurrence}` === pendingRecurringUndo.taskKey)
-      ).length;
-      const total = tasks.length;
-      return {
-        openCount: total - done,
-        doneCount: done,
-        progressPct: total > 0 ? Math.round((done / total) * 100) : 0,
-      };
-    }
-
-    const relevant =
-      activeTab === 'rutinas'
-        ? routinesDoc.tasks()
-        : activeTab === 'proximamente'
-          ? todoDoc.tasks().filter((t) => isProximamenteSection(t.section))
-          : activeTab === 'todo'
-            ? todoDoc.tasks()
-            : [
-                ...routinesDoc.tasks(),
-                ...recurringDoc.tasks().filter((t) => {
-                  if (!isTaskDueOrOverdue(t.text, today)) return false;
-                  if (
-                    pendingRecurringUndo &&
-                    `${t.section}:${t.text}:${t.occurrence}` === pendingRecurringUndo.taskKey
-                  ) {
-                    return false;
-                  }
-                  return true;
-                }),
-                ...todoDoc.tasks().filter((t) => !isProximamenteSection(t.section)),
-              ];
-    const done = relevant.filter((t) => t.done).length;
-    const total = relevant.length;
-    return {
-      openCount: total - done,
-      doneCount: done,
-      progressPct: total > 0 ? Math.round((done / total) * 100) : 0,
-    };
-  }, [activeTab, baseTasks, pendingRecurringUndo, recurringDoc, routinesDoc, today, todoDoc]);
-
-  const totalQueued = queues.todo.length + queues.routines.length + queues.recurring.length;
-
-  const logLines = useMemo(() => {
-    return cache.log.content
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l.startsWith('- '));
-  }, [cache.log.content]);
-
-  const handleSaveConfig = (nextCfg: GitHubConfig) => {
-    saveConfig(nextCfg);
-    setCfg(nextCfg);
-    setShowSettings(false);
-    setCache(emptyCache());
-    setBaseTasksCache({});
-    saveBaseTasksCache({});
-    etagsRef.current = { todo: undefined, routines: undefined, recurring: undefined, log: undefined };
-    baseTasksDirEtagRef.current = undefined;
-    void flushAll(nextCfg);
-  };
-
-  const syncDotColor =
-    syncState === 'error'
-      ? 'bg-[#f7768e]'
-      : !isOnline || syncState === 'offline'
-        ? 'bg-[#e0af68]'
-        : syncState === 'syncing'
-          ? 'bg-[#7aa2f7] animate-pulse'
-          : 'bg-[#9ece6a]';
-
-  const tabs: { id: ActiveTab; label: string }[] = [
-    { id: 'hoy', label: 'hoy' },
-    { id: 'proximamente', label: 'próximamente' },
-    { id: 'tareas', label: 'tareas' },
-    { id: 'calendario', label: 'cal' },
-    { id: 'rutinas', label: 'rutinas' },
-    { id: 'recurrentes', label: 'recurrentes' },
-    { id: 'todo', label: 'todo' },
-    { id: 'log', label: 'log' },
-  ];
-
-  const PULL_THRESHOLD = 64;
-
-  const handlePullStart = (e: React.TouchEvent) => {
-    if (e.touches.length !== 1 || window.scrollY > 2 || syncState === 'syncing') {
-      pullStartYRef.current = null;
-      return;
-    }
-    pullStartYRef.current = e.touches[0].clientY;
-    pullStartXRef.current = e.touches[0].clientX;
-    pullVibratedRef.current = false;
-  };
-
-  const handlePullMove = (e: React.TouchEvent) => {
-    if (pullStartYRef.current === null || e.touches.length !== 1) return;
-    const dy = e.touches[0].clientY - pullStartYRef.current;
-    const dx = e.touches[0].clientX - pullStartXRef.current;
-    if (dy <= 0 || Math.abs(dx) > Math.abs(dy)) {
-      if (pullDistance > 0) setPullDistance(0);
-      return;
-    }
-    const damped = Math.round(92 * (1 - Math.exp(-dy / 140)));
-    if (damped >= PULL_THRESHOLD && !pullVibratedRef.current) {
-      pullVibratedRef.current = true;
-      if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
-        navigator.vibrate(12);
-      }
-    }
-    setPullDistance(damped);
-  };
-
-  const findLinkedBaseTask = useCallback(
-    (rawText: string): BaseTask | undefined => {
-      let clean = parseTaskDisplay(rawText, false)
-        .segments.map((s) => s.text)
-        .join('')
-        .trim();
-      if (clean.startsWith('[[') && clean.endsWith(']]')) {
-        clean = clean.slice(2, -2).split('|')[0].trim();
-      }
-      if (!clean) return undefined;
-      const lower = clean.toLowerCase();
-      return baseTasks.find((bt) => bt.name.toLowerCase() === lower);
-    },
-    [baseTasks]
+    [mutateBaseTaskSubtasks, showToast]
   );
 
   const handleDeleteBaseSubtask = useCallback(
     (task: BaseTask, subtask: TaskItem) => {
-      void mutateBaseTaskSubtasks(task, [
-        {
-          kind: 'delete',
-          target: taskToRef(subtask),
-        },
-      ]);
+      void mutateBaseTaskSubtasks(task, [{ kind: 'delete', target: taskToRef(subtask) }]);
       showToast('✓ Subtarea eliminada');
     },
     [mutateBaseTaskSubtasks, showToast]
@@ -1288,9 +891,7 @@ export function App() {
             showToast(`✓ Notas guardadas en ${task.name}`);
             return;
           } catch (err) {
-            if (err instanceof Error && err.name === 'GitHubConflictError') {
-              continue;
-            }
+            if (err instanceof GitHubConflictError) continue;
             throw err;
           }
         }
@@ -1302,32 +903,165 @@ export function App() {
     [cfg, showToast, updateBaseTaskCacheEntry]
   );
 
-  const handleSendBaseTaskToHoy = useCallback(
-    (bt: BaseTask) => {
-      const want = bt.name.trim().toLowerCase();
-      const exists = todoDoc.tasks().some(
-        (t) =>
-          t.section.toLowerCase() === hoySectionName.toLowerCase() &&
-          parseTaskDisplay(t.text, false)
-            .segments.map((s) => s.text)
-            .join('')
-            .trim()
-            .toLowerCase() === want
-      );
-      if (exists) {
-        showToast(`Ya está en ${hoySectionName}: ${bt.name}`);
-        return;
+  const findLinkedBaseTask = useCallback(
+    (rawText: string): BaseTask | undefined => {
+      let clean = parseTaskDisplay(rawText, false)
+        .segments.map((s) => s.text)
+        .join('')
+        .trim();
+      if (clean.startsWith('[[') && clean.endsWith(']]')) {
+        clean = clean.slice(2, -2).split('|')[0].trim();
       }
-      enqueueOp('todo', {
-        kind: 'add',
-        target: { section: hoySectionName, text: '', occurrence: 0 },
-        newText: bt.name,
-        done: false,
-      });
-      showToast(`→ "${bt.name}" añadida a ${hoySectionName}`);
+      if (!clean) return undefined;
+      const lower = clean.toLowerCase();
+      return baseTasks.find((bt) => bt.name.toLowerCase() === lower);
     },
-    [enqueueOp, hoySectionName, showToast, todoDoc]
+    [baseTasks]
   );
+
+  const displayGroups = useMemo<DisplayGroup[]>(() => {
+    const groups: DisplayGroup[] = [];
+    const pushDocSections = (
+      docKey: EditableDocKey,
+      items: TaskItem[],
+      badgeColor: string,
+      fallbackTitle: string
+    ) => {
+      const filtered = filterTasks(items);
+      const map = new Map<string, TaskItem[]>();
+      for (const item of filtered) {
+        const sec = item.section || fallbackTitle;
+        const arr = map.get(sec) || [];
+        arr.push(item);
+        map.set(sec, arr);
+      }
+      for (const [title, secItems] of map.entries()) {
+        groups.push({ id: `${docKey}:${title}`, docKey, title, badgeColor, items: secItems });
+      }
+    };
+
+    const dueRecurring = recurringDoc.tasks().filter((t) => {
+      if (!isTaskDueOrOverdue(t.text, today)) return false;
+      if (
+        pendingRecurringUndo &&
+        `${t.section}:${t.text}:${t.occurrence}` === pendingRecurringUndo.taskKey
+      ) {
+        return false;
+      }
+      return true;
+    });
+    const filteredDue = filterTasks(dueRecurring);
+    if (filteredDue.length > 0) {
+      groups.push({
+        id: 'recurring:due',
+        docKey: 'recurring',
+        title: 'toca hoy (recurrentes)',
+        badgeColor: 'text-[#bb9af7]',
+        items: filteredDue,
+      });
+    }
+
+    pushDocSections('routines', routinesDoc.tasks(), 'text-[#7dcfff]', 'rutina diaria');
+    pushDocSections(
+      'todo',
+      todoDoc.tasks().filter((t) => !isProximamenteSection(t.section)),
+      'text-[#e0af68]',
+      'hoy'
+    );
+
+    return groups;
+  }, [filterTasks, pendingRecurringUndo, recurringDoc, routinesDoc, today, todoDoc]);
+
+  const { openCount, doneCount, progressPct } = useMemo(() => {
+    if (activeTab === 'calendario') {
+      const datedBase = baseTasks.filter((t) => Boolean(t.fechaDate));
+      const datedRec = recurringDoc.tasks().filter((t) => Boolean(extractDueDate(t.text)));
+      const datedTodo = todoDoc.tasks().filter((t) => Boolean(extractDueDate(t.text)));
+      const done =
+        datedBase.filter((t) => t.estado).length + datedTodo.filter((t) => t.done).length;
+      const total = datedBase.length + datedRec.length + datedTodo.length;
+      return {
+        openCount: total - done,
+        doneCount: done,
+        progressPct: total > 0 ? Math.round((done / total) * 100) : 0,
+      };
+    }
+
+    const relevant = [
+      ...routinesDoc.tasks(),
+      ...recurringDoc.tasks().filter((t) => {
+        if (!isTaskDueOrOverdue(t.text, today)) return false;
+        if (
+          pendingRecurringUndo &&
+          `${t.section}:${t.text}:${t.occurrence}` === pendingRecurringUndo.taskKey
+        ) {
+          return false;
+        }
+        return true;
+      }),
+      ...todoDoc.tasks().filter((t) => !isProximamenteSection(t.section)),
+    ];
+    const done = relevant.filter((t) => t.done).length;
+    const total = relevant.length;
+    return {
+      openCount: total - done,
+      doneCount: done,
+      progressPct: total > 0 ? Math.round((done / total) * 100) : 0,
+    };
+  }, [activeTab, baseTasks, pendingRecurringUndo, recurringDoc, routinesDoc, today, todoDoc]);
+
+  const totalQueued = queues.todo.length + queues.routines.length + queues.recurring.length;
+
+  const handleSaveConfig = (nextCfg: GitHubConfig) => {
+    saveConfig(nextCfg);
+    setCfg(nextCfg);
+    setShowSettings(false);
+    setCache(emptyCache());
+    setBaseTasksCache({});
+    saveBaseTasksCache({});
+    etagsRef.current = { todo: undefined, routines: undefined, recurring: undefined, log: undefined };
+    baseTasksDirEtagRef.current = undefined;
+    void flushAll(nextCfg);
+  };
+
+  const syncDotColor =
+    syncState === 'error'
+      ? 'bg-[#f7768e]'
+      : !isOnline || syncState === 'offline'
+        ? 'bg-[#e0af68]'
+        : syncState === 'syncing'
+          ? 'bg-[#7aa2f7] animate-pulse'
+          : 'bg-[#9ece6a]';
+
+  const PULL_THRESHOLD = 64;
+
+  const handlePullStart = (e: React.TouchEvent) => {
+    if (e.touches.length !== 1 || window.scrollY > 2 || syncState === 'syncing') {
+      pullStartYRef.current = null;
+      return;
+    }
+    pullStartYRef.current = e.touches[0].clientY;
+    pullStartXRef.current = e.touches[0].clientX;
+    pullVibratedRef.current = false;
+  };
+
+  const handlePullMove = (e: React.TouchEvent) => {
+    if (pullStartYRef.current === null || e.touches.length !== 1) return;
+    const dy = e.touches[0].clientY - pullStartYRef.current;
+    const dx = e.touches[0].clientX - pullStartXRef.current;
+    if (dy <= 0 || Math.abs(dx) > Math.abs(dy)) {
+      if (pullDistance > 0) setPullDistance(0);
+      return;
+    }
+    const damped = Math.round(92 * (1 - Math.exp(-dy / 140)));
+    if (damped >= PULL_THRESHOLD && !pullVibratedRef.current) {
+      pullVibratedRef.current = true;
+      if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+        navigator.vibrate(12);
+      }
+    }
+    setPullDistance(damped);
+  };
 
   const handlePullEnd = () => {
     if (pullDistance >= PULL_THRESHOLD) {
@@ -1352,19 +1086,7 @@ export function App() {
             <span className={`h-2 w-2 shrink-0 ${syncDotColor}`} />
             <span className="text-xs font-bold text-[#7aa2f7]">❯</span>
             <h1 className="truncate text-sm font-semibold tracking-tight text-[#c0caf5]">
-              {activeTab === 'tareas'
-                ? 'Archivos/Tareas/'
-                : activeTab === 'calendario'
-                  ? 'Calendario'
-                  : activeTab === 'rutinas'
-                    ? '_Rutinas.md'
-                    : activeTab === 'recurrentes'
-                      ? '_Recurrentes.md'
-                      : activeTab === 'log'
-                        ? '_Log.md'
-                        : activeTab === 'proximamente'
-                          ? 'Próximamente'
-                          : cfg.path || '_ToDo.md'}
+              {activeTab === 'calendario' ? 'Calendario' : 'Hoy'}
             </h1>
             {totalQueued > 0 && (
               <span className="border border-[#e0af68]/50 bg-[#e0af68]/10 px-1.5 py-0.5 text-[10px] text-[#e0af68]">
@@ -1374,37 +1096,30 @@ export function App() {
           </div>
 
           <div className="flex items-center gap-0.5">
-            {activeTab === 'rutinas' && cache.routines.content.trim() && (
-              <button
-                type="button"
-                onClick={() => void handleManualResetRoutines()}
-                className="p-1.5 text-[#565f89] hover:text-[#7dcfff]"
-                title="Resetear rutinas ahora"
-                aria-label="Resetear rutinas"
-              >
-                <RotateCcw className="h-4 w-4" />
-              </button>
+            {activeTab === 'hoy' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setShowSearch((s) => !s)}
+                  className={`p-1.5 transition ${
+                    showSearch || filter ? 'text-[#7aa2f7]' : 'text-[#565f89] hover:text-[#c0caf5]'
+                  }`}
+                  aria-label="Buscar"
+                >
+                  <Search className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHideDone((h) => !h)}
+                  className={`p-1.5 transition ${
+                    hideDone ? 'text-[#7aa2f7]' : 'text-[#565f89] hover:text-[#c0caf5]'
+                  }`}
+                  aria-label={hideDone ? 'Mostrar completadas' : 'Ocultar completadas'}
+                >
+                  {hideDone ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </>
             )}
-            <button
-              type="button"
-              onClick={() => setShowSearch((s) => !s)}
-              className={`p-1.5 transition ${
-                showSearch || filter ? 'text-[#7aa2f7]' : 'text-[#565f89] hover:text-[#c0caf5]'
-              }`}
-              aria-label="Buscar"
-            >
-              <Search className="h-4 w-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setHideDone((h) => !h)}
-              className={`p-1.5 transition ${
-                hideDone ? 'text-[#7aa2f7]' : 'text-[#565f89] hover:text-[#c0caf5]'
-              }`}
-              aria-label={hideDone ? 'Mostrar completadas' : 'Ocultar completadas'}
-            >
-              {hideDone ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-            </button>
             <button
               type="button"
               onClick={() => void flushAll()}
@@ -1427,27 +1142,25 @@ export function App() {
           </div>
         </div>
 
-        {/* Metrics + 2px terminal progress line */}
-        {activeTab !== 'log' && (
-          <div className="px-3.5 pb-2">
-            <div className="mb-1.5 flex items-center justify-between text-[11px] text-[#565f89]">
-              <span>
-                <span className="text-[#c0caf5]">{openCount}</span> open ·{' '}
-                <span className="text-[#9ece6a]">{doneCount}</span> done
-              </span>
-              <span>{progressPct}%</span>
-            </div>
-            <div className="h-[2px] w-full bg-[#1f2335]">
-              <div
-                className="h-full bg-[#9ece6a] transition-all duration-300"
-                style={{ width: `${progressPct}%` }}
-              />
-            </div>
+        {/* Metrics + 2px progress line */}
+        <div className="px-3.5 pb-2">
+          <div className="mb-1.5 flex items-center justify-between text-[11px] text-[#565f89]">
+            <span>
+              <span className="text-[#c0caf5]">{openCount}</span> open ·{' '}
+              <span className="text-[#9ece6a]">{doneCount}</span> done
+            </span>
+            <span>{progressPct}%</span>
           </div>
-        )}
+          <div className="h-[2px] w-full bg-[#1f2335]">
+            <div
+              className="h-full bg-[#9ece6a] transition-all duration-300"
+              style={{ width: `${progressPct}%` }}
+            />
+          </div>
+        </div>
 
         {/* Search prompt */}
-        {showSearch && (
+        {showSearch && activeTab === 'hoy' && (
           <div className="flex items-center gap-2 border-t border-[#292e42] bg-[#16161e] px-3.5 py-2">
             <span className="text-xs font-bold text-[#7aa2f7]">/</span>
             <input
@@ -1471,45 +1184,49 @@ export function App() {
           </div>
         )}
 
-        {/* tmux-style buffer tabs */}
-        <div className="flex overflow-x-auto border-t border-[#1f2335] px-2 [scrollbar-width:none]">
-          {tabs.map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setActiveTab(tab.id)}
-              className={`shrink-0 border-b-2 px-3 py-2 text-[11px] font-medium tracking-wider uppercase transition ${
-                activeTab === tab.id
-                  ? 'border-[#7aa2f7] text-[#7aa2f7]'
-                  : 'border-transparent text-[#565f89] hover:text-[#a9b1d6]'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
+        {/* Ultra-clean 2-tab bar: HOY | CALENDARIO */}
+        <div className="grid grid-cols-2 border-t border-[#1f2335]">
+          <button
+            type="button"
+            onClick={() => setActiveTab('hoy')}
+            className={`border-b-2 py-2.5 text-center text-[11px] font-semibold tracking-widest uppercase transition ${
+              activeTab === 'hoy'
+                ? 'border-[#7aa2f7] text-[#7aa2f7]'
+                : 'border-transparent text-[#565f89] hover:text-[#a9b1d6]'
+            }`}
+          >
+            hoy
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('calendario')}
+            className={`border-b-2 py-2.5 text-center text-[11px] font-semibold tracking-widest uppercase transition ${
+              activeTab === 'calendario'
+                ? 'border-[#7aa2f7] text-[#7aa2f7]'
+                : 'border-transparent text-[#565f89] hover:text-[#a9b1d6]'
+            }`}
+          >
+            calendario
+          </button>
         </div>
 
-        {/* 3-second recurring completion undo banner */}
+        {/* 3-second Undo / Cancel banner for recurring completions */}
         {pendingRecurringUndo && (
-          <div className="flex items-center justify-between gap-2 border-t border-[#9ece6a]/50 bg-[#9ece6a]/15 px-3.5 py-2 text-[11px] text-[#9ece6a]">
-            <span className="min-w-0 truncate">
-              ✓{' '}
-              <strong className="font-semibold text-[#c0caf5]">
-                {pendingRecurringUndo.titleClean}
-              </strong>{' '}
-              → {pendingRecurringUndo.nextDue}
+          <div className="flex items-center justify-between gap-2 border-t border-[#bb9af7]/40 bg-[#bb9af7]/15 px-3.5 py-2 text-[11px] text-[#c0caf5]">
+            <span className="truncate">
+              <span className="font-bold text-[#9ece6a]">✓</span> {pendingRecurringUndo.titleClean}{' '}
+              <span className="text-[#bb9af7]">→ {pendingRecurringUndo.nextDue}</span>
             </span>
             <button
               type="button"
               onClick={cancelPendingRecurring}
-              className="shrink-0 border border-[#f7768e]/60 bg-[#f7768e]/15 px-2 py-0.5 text-[10px] font-bold tracking-wider text-[#f7768e] uppercase active:bg-[#f7768e] active:text-[#0f111a]"
+              className="shrink-0 border border-[#f7768e]/60 bg-[#f7768e]/15 px-2 py-0.5 text-[10px] font-semibold tracking-wider text-[#f7768e] uppercase active:bg-[#f7768e] active:text-[#0f111a]"
             >
               [ CANCELAR ]
             </button>
           </div>
         )}
 
-        {/* Toast / error / offline banner */}
         {toast && (
           <div className="border-t border-[#9ece6a]/30 bg-[#9ece6a]/10 px-3.5 py-1.5 text-[11px] text-[#9ece6a]">
             {toast}
@@ -1554,150 +1271,72 @@ export function App() {
       </div>
 
       {/* Main Content */}
-      <main className="flex-1 px-3 py-3 pb-28">
-        {activeTab === 'log' ? (
-          <section className="border border-[#292e42] bg-[#131520]">
-            <div className="flex items-center justify-between border-b border-[#292e42] bg-[#161826] px-3 py-1.5">
-              <span className="text-[11px] font-semibold tracking-wider text-[#9ece6a] uppercase">
-                # historial (_Log.md)
-              </span>
-              <span className="text-[10px] text-[#565f89]">{logLines.length} entradas</span>
-            </div>
-            {logLines.length === 0 ? (
-              <div className="p-6 text-center text-xs text-[#565f89]">
-                — aún no hay registros en _Log.md —
-              </div>
-            ) : (
-              <ul className="divide-y divide-[#1f2335]">
-                {logLines.map((line, i) => {
-                  const clean = line.slice(2);
-                  const [datePart, ...rest] = clean.split(' | ');
-                  return (
-                    <li key={i} className="px-3 py-2 text-xs leading-relaxed">
-                      <span className="mr-2 font-semibold text-[#7aa2f7]">{datePart}</span>
-                      <span className="text-[#a9b1d6]">{rest.join(' · ')}</span>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </section>
-        ) : activeTab === 'tareas' ? (
-          <TareasView
-            tasks={baseTasks}
-            today={today}
-            searchFilter={filter}
-            expandedPath={expandedBaseTaskPath}
-            onExpandedPathChange={setExpandedBaseTaskPath}
-            onToggleEstado={handleToggleBaseTaskEstado}
-            onToggleSubtask={handleToggleBaseSubtask}
-            onAddSubtask={handleAddBaseSubtask}
-            onDeleteSubtask={handleDeleteBaseSubtask}
-            onUpdateProperties={handleUpdateBaseTaskProps}
-            onUpdateNotes={handleUpdateBaseTaskNotes}
-            onSendToHoy={handleSendBaseTaskToHoy}
-            onCreateTask={handleCreateBaseTask}
-            isSyncing={syncState === 'syncing'}
-          />
-        ) : activeTab === 'calendario' ? (
+      <main className="flex-1 px-3 py-3 pb-24">
+        {activeTab === 'calendario' ? (
           <CalendarView
             baseTasks={baseTasks}
             recurringTasks={recurringDoc.tasks()}
             todoTasks={todoDoc.tasks()}
             today={today}
             onToggleBaseTask={handleToggleBaseTaskEstado}
-            onOpenBaseTask={(task) => {
-              setExpandedBaseTaskPath(task.path);
-              setActiveTab('tareas');
-            }}
+            onOpenBaseTask={(task) => setOpenBaseTaskPath(task.path)}
             onToggleRecurring={(task) => handleToggle('recurring', task)}
             onToggleTodo={(task) => handleToggle('todo', task)}
           />
-        ) : displayGroups.length === 0 &&
-          !(activeTab === 'hoy' && upcomingBaseTasks.length > 0) ? (
+        ) : displayGroups.length === 0 && upcomingBaseTasks.length === 0 ? (
           <div className="mt-10 border border-dashed border-[#292e42] p-6 text-center text-xs text-[#565f89]">
-            {syncState === 'syncing'
-              ? '↻ sincronizando con github...'
-              : activeTab === 'proximamente'
-                ? '— sin tareas en Próximamente —'
-                : activeTab === 'rutinas'
-                  ? '— _Rutinas.md vacío. Añade tus hábitos diarios abajo —'
-                  : activeTab === 'recurrentes'
-                    ? '— _Recurrentes.md vacío. Ej: **Cortar pelo** 🔁 every month —'
-                    : '— sin tareas —'}
+            {syncState === 'syncing' ? '↻ sincronizando con github...' : '— sin tareas para hoy —'}
           </div>
         ) : (
           <div className="space-y-4">
-            {activeTab === 'hoy' && upcomingBaseTasks.length > 0 && (
+            {upcomingBaseTasks.length > 0 && (
               <section className="border border-[#292e42] bg-[#131520]">
                 <div className="flex items-center justify-between border-b border-[#292e42] bg-[#161826] px-3 py-1.5">
                   <span className="text-[11px] font-semibold tracking-wider text-[#f7768e] uppercase">
-                    # ENTREGAS / HITOS (≤7d)
+                    # entregas / hitos (≤7d)
                   </span>
-                  <span className="text-[10px] text-[#565f89]">
-                    {upcomingBaseTasks.length}
-                  </span>
+                  <span className="text-[10px] text-[#565f89]">{upcomingBaseTasks.length}</span>
                 </div>
                 <ul className="divide-y divide-[#1f2335]">
                   {upcomingBaseTasks.map((bt) => {
-                    const countdown = formatCountdown(bt.fechaDate, today);
-                    const catPill = [bt.categoriaLabel, bt.subcategoria]
-                      .filter(Boolean)
-                      .join(' · ');
-                    const subTotal = bt.subtasks.length;
-                    const subDone = bt.subtasks.filter((s) => s.done).length;
+                    const cd = formatCountdown(bt.fechaDate, today);
                     return (
                       <li
                         key={bt.path}
-                        className="flex items-start gap-2 px-3 py-2.5 transition-colors active:bg-[#1f2335]"
+                        className="flex items-start gap-2 px-3 py-2.5 active:bg-[#1f2335]"
                       >
                         <button
                           type="button"
                           onClick={() => handleToggleBaseTaskEstado(bt)}
-                          aria-label={bt.estado ? 'Reabrir entrega' : 'Completar entrega'}
-                          className={`-ml-1 shrink-0 px-1 py-0.5 text-sm font-bold tracking-tight transition ${
-                            bt.estado ? 'text-[#9ece6a]' : 'text-[#f7768e]'
-                          }`}
+                          className="-ml-1 shrink-0 px-1 py-0.5 text-sm font-bold text-[#ff9e64]"
+                          aria-label={`Completar ${bt.name}`}
                         >
-                          {bt.estado ? '[✓]' : '[ ]'}
+                          [ ]
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
-                            setExpandedBaseTaskPath(bt.path);
-                            setActiveTab('tareas');
-                          }}
+                          onClick={() => setOpenBaseTaskPath(bt.path)}
                           className="min-w-0 flex-1 py-0.5 text-left"
                         >
-                          <div className="text-[13px] leading-snug font-medium break-words text-[#c0caf5]">
+                          <div className="text-[13px] leading-snug font-bold break-words text-[#ff9e64]">
+                            <span className="mr-1.5">◆</span>
                             {bt.name}
                           </div>
                           <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
-                            {countdown && (
+                            {cd && (
                               <span
                                 className={`border px-1.5 py-0.5 ${
-                                  countdown.tone === 'overdue'
+                                  cd.tone === 'overdue'
                                     ? 'border-[#f7768e]/50 bg-[#f7768e]/10 text-[#f7768e]'
                                     : 'border-[#e0af68]/50 bg-[#e0af68]/10 text-[#e0af68]'
                                 }`}
                               >
-                                {countdown.label}
+                                {cd.label}
                               </span>
                             )}
-                            {catPill && (
-                              <span
-                                className={`border px-1.5 py-0.5 ${
-                                  bt.isMuia
-                                    ? 'border-[#bb9af7]/40 bg-[#bb9af7]/10 text-[#bb9af7]'
-                                    : 'border-[#7dcfff]/40 bg-[#7dcfff]/10 text-[#7dcfff]'
-                                }`}
-                              >
-                                {catPill}
-                              </span>
-                            )}
-                            {subTotal > 0 && (
-                              <span className="border border-[#292e42] bg-[#16161e] px-1.5 py-0.5 text-[#a9b1d6]">
-                                {subDone}/{subTotal}
+                            {bt.categoriaLabel && (
+                              <span className="border border-[#bb9af7]/40 bg-[#bb9af7]/10 px-1.5 py-0.5 text-[#bb9af7]">
+                                {bt.categoriaLabel}
                               </span>
                             )}
                           </div>
@@ -1708,6 +1347,7 @@ export function App() {
                 </ul>
               </section>
             )}
+
             {displayGroups.map((group) => {
               const groupPending = group.items.filter((i) => !i.done).length;
               return (
@@ -1731,15 +1371,11 @@ export function App() {
                       let hiddenAboveIndent: number | null = null;
                       return group.items.map((task, idx) => {
                         const indentLevel = indentOf(task);
-
                         if (hiddenAboveIndent !== null) {
-                          if (indentLevel > hiddenAboveIndent) {
-                            return null;
-                          }
+                          if (indentLevel > hiddenAboveIndent) return null;
                           hiddenAboveIndent = null;
                         }
 
-                        // Count direct & nested subtasks underneath this task
                         let childTotal = 0;
                         let childDone = 0;
                         for (let j = idx + 1; j < group.items.length; j++) {
@@ -1750,9 +1386,7 @@ export function App() {
 
                         const collapseKey = `${group.docKey}:${task.section}:${task.text}:${task.occurrence}`;
                         const isCollapsed = childTotal > 0 && Boolean(collapsed[collapseKey]);
-                        if (isCollapsed) {
-                          hiddenAboveIndent = indentLevel;
-                        }
+                        if (isCollapsed) hiddenAboveIndent = indentLevel;
 
                         const nextTask = group.items[idx + 1];
                         const nextIndent = nextTask ? indentOf(nextTask) : 0;
@@ -1761,16 +1395,8 @@ export function App() {
                         const rowKey = `${group.docKey}:${task.lineIndex}`;
                         const isEditing = editingKey === rowKey;
                         const display = parseTaskDisplay(task.text, task.done);
-                        const recurringTaskKey = `${task.section}:${task.text}:${task.occurrence}`;
-                        const isPendingRecurring =
-                          group.docKey === 'recurring' &&
-                          pendingRecurringUndo?.taskKey === recurringTaskKey;
-                        const isRecurringInSchedule =
-                          group.docKey === 'recurring' &&
-                          (isPendingRecurring || !isTaskDueOrOverdue(task.text, today));
 
                         const isTodoTopLevel = group.docKey === 'todo' && indentLevel === 0;
-                        const inProx = isProximamenteSection(task.section);
                         const linkedBaseTask =
                           group.docKey === 'todo' ? findLinkedBaseTask(task.text) : undefined;
 
@@ -1780,13 +1406,9 @@ export function App() {
                             disabled={isEditing}
                             rightLabel={
                               isTodoTopLevel
-                                ? inProx
-                                  ? '→ Hoy'
-                                  : '→ Próx'
+                                ? '→ Próx'
                                 : group.docKey === 'recurring'
-                                  ? isRecurringInSchedule
-                                    ? '↺ a Hoy'
-                                    : '✓ hecho'
+                                  ? '✓ hecho'
                                   : task.done
                                     ? '○ reabrir'
                                     : '✓ hecho'
@@ -1802,17 +1424,14 @@ export function App() {
                             leftColorClass="text-[#7aa2f7]"
                             onSwipeRight={() => {
                               if (isTodoTopLevel) {
-                                handleMoveSection(
-                                  task,
-                                  inProx ? hoySectionName : proximamenteSectionName
-                                );
+                                handleMoveSection(task, proximamenteSectionName);
                               } else {
                                 handleToggle(group.docKey, task);
                               }
                             }}
                             onSwipeLeft={() => startEdit(group.docKey, task)}
                             className={`group flex items-start gap-2 px-3 py-2.5 transition-colors active:bg-[#1f2335] ${
-                              task.done || isRecurringInSchedule ? 'bg-[#0f111a]/40' : ''
+                              task.done ? 'bg-[#0f111a]/40' : ''
                             }`}
                           >
                             {indentLevel > 0 && (
@@ -1827,32 +1446,16 @@ export function App() {
                             <button
                               type="button"
                               onClick={() => handleToggle(group.docKey, task)}
-                              aria-label={
-                                group.docKey === 'recurring'
-                                  ? isRecurringInSchedule
-                                    ? 'Devolver recurrente a Hoy'
-                                    : 'Completar recurrente'
-                                  : task.done
-                                    ? 'Desmarcar tarea'
-                                    : 'Completar tarea'
-                              }
+                              aria-label={task.done ? 'Desmarcar tarea' : 'Completar tarea'}
                               className={`-ml-1 shrink-0 px-1 py-0.5 text-sm font-bold tracking-tight transition ${
                                 group.docKey === 'recurring'
-                                  ? isRecurringInSchedule
-                                    ? 'text-[#9ece6a]'
-                                    : 'text-[#bb9af7]'
+                                  ? 'text-[#bb9af7]'
                                   : task.done
                                     ? 'text-[#9ece6a]'
                                     : 'text-[#7aa2f7]'
                               }`}
                             >
-                              {group.docKey === 'recurring'
-                                ? isRecurringInSchedule
-                                  ? '[✓]'
-                                  : '[↻]'
-                                : task.done
-                                  ? '[✓]'
-                                  : '[ ]'}
+                              {group.docKey === 'recurring' ? '[↻]' : task.done ? '[✓]' : '[ ]'}
                             </button>
 
                             {isEditing ? (
@@ -1868,7 +1471,6 @@ export function App() {
                                   autoFocus
                                   className="w-full border border-[#7aa2f7] bg-[#0f111a] px-2 py-1.5 text-xs text-[#c0caf5] focus:outline-none"
                                 />
-                                {/* Subtask & indent controls */}
                                 <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
                                   <button
                                     type="button"
@@ -1887,7 +1489,7 @@ export function App() {
                                       onClick={() => handleIndent(group.docKey, task)}
                                       className="border border-[#292e42] bg-[#16161e] px-2 py-1 text-[#a9b1d6]"
                                     >
-                                      ⇥ hacer subtarea
+                                      ⇥ sub
                                     </button>
                                   )}
                                   {indentLevel > 0 && (
@@ -1896,41 +1498,32 @@ export function App() {
                                       onClick={() => handleOutdent(group.docKey, task)}
                                       className="border border-[#292e42] bg-[#16161e] px-2 py-1 text-[#a9b1d6]"
                                     >
-                                      ⇤ subir nivel
+                                      ⇤ nivel
                                     </button>
                                   )}
                                   <button
                                     type="button"
                                     onClick={() => handleMoveOrder(group.docKey, task, 'up')}
-                                    className="border border-[#292e42] bg-[#16161e] px-2 py-1 text-[#a9b1d6] active:border-[#7aa2f7] active:text-[#7aa2f7]"
-                                    aria-label="Subir tarea"
+                                    className="border border-[#292e42] bg-[#16161e] px-2 py-1 text-[#a9b1d6]"
                                   >
-                                    [ ↑ ]
+                                    ↑
                                   </button>
                                   <button
                                     type="button"
                                     onClick={() => handleMoveOrder(group.docKey, task, 'down')}
-                                    className="border border-[#292e42] bg-[#16161e] px-2 py-1 text-[#a9b1d6] active:border-[#7aa2f7] active:text-[#7aa2f7]"
-                                    aria-label="Bajar tarea"
+                                    className="border border-[#292e42] bg-[#16161e] px-2 py-1 text-[#a9b1d6]"
                                   >
-                                    [ ↓ ]
+                                    ↓
                                   </button>
-                                  {group.docKey === 'todo' && indentLevel === 0 && (
+                                  {isTodoTopLevel && (
                                     <button
                                       type="button"
                                       onClick={() =>
-                                        handleMoveSection(
-                                          task,
-                                          isProximamenteSection(task.section)
-                                            ? hoySectionName
-                                            : proximamenteSectionName
-                                        )
+                                        handleMoveSection(task, proximamenteSectionName)
                                       }
-                                      className="border border-[#e0af68]/40 bg-[#e0af68]/10 px-2 py-1 text-[#e0af68] active:bg-[#e0af68]/20"
+                                      className="border border-[#e0af68]/40 bg-[#e0af68]/10 px-2 py-1 text-[#e0af68]"
                                     >
-                                      {isProximamenteSection(task.section)
-                                        ? '[ → Hoy ]'
-                                        : '[ → Próx ]'}
+                                      → Próx
                                     </button>
                                   )}
                                 </div>
@@ -2001,14 +1594,8 @@ export function App() {
                                   {(display.dueDate ||
                                     display.recurrence ||
                                     display.doneDate ||
-                                    display.tags.length > 0 ||
-                                    isRecurringInSchedule) && (
+                                    display.tags.length > 0) && (
                                     <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
-                                      {isRecurringInSchedule && (
-                                        <span className="border border-[#9ece6a]/40 bg-[#9ece6a]/10 px-1.5 py-0.5 text-[#9ece6a]">
-                                          en plazo
-                                        </span>
-                                      )}
                                       {display.dueDate && (
                                         <span
                                           className={`border px-1.5 py-0.5 ${
@@ -2040,10 +1627,7 @@ export function App() {
                                 {linkedBaseTask && (
                                   <button
                                     type="button"
-                                    onClick={() => {
-                                      setExpandedBaseTaskPath(linkedBaseTask.path);
-                                      setActiveTab('tareas');
-                                    }}
+                                    onClick={() => setOpenBaseTaskPath(linkedBaseTask.path)}
                                     className="shrink-0 border border-[#ff9e64]/50 bg-[#ff9e64]/10 px-1.5 py-0.5 text-[10px] font-semibold text-[#ff9e64] active:bg-[#ff9e64] active:text-[#0f111a]"
                                     aria-label="Abrir nota de tarea"
                                   >
@@ -2086,13 +1670,13 @@ export function App() {
         )}
       </main>
 
-      {/* Bottom Neovim-style Quick-Add Prompt (hidden on Log, Tareas & Calendario tabs) */}
-      {activeTab !== 'log' && activeTab !== 'tareas' && activeTab !== 'calendario' && (
+      {/* Ultra-minimal bottom quick-add bar (HOY only) */}
+      {activeTab === 'hoy' && (
         <form
           onSubmit={handleAdd}
           className="safe-bottom fixed inset-x-0 bottom-0 z-20 mx-auto max-w-xl border-t border-[#292e42] bg-[#0f111a]/95 px-3 pt-2 backdrop-blur-sm"
         >
-          {subtaskParent ? (
+          {subtaskParent && (
             <div className="mb-1.5 flex items-center justify-between border border-[#7dcfff]/40 bg-[#7dcfff]/10 px-2 py-1 text-[11px] text-[#7dcfff]">
               <span className="truncate">
                 └─ subtarea de:{' '}
@@ -2111,37 +1695,6 @@ export function App() {
                 <X className="h-3.5 w-3.5" />
               </button>
             </div>
-          ) : (
-            <>
-              {newTargetDoc === 'recurring' && (
-                <RecurrencePicker value={recurDraft} onChange={setRecurDraft} />
-              )}
-              <div className="mb-1.5 flex flex-wrap items-center gap-2 text-[10px] text-[#565f89]">
-                <span>target:</span>
-                <select
-                  value={newTargetDoc}
-                  onChange={(e) => setNewTargetDoc(e.target.value as EditableDocKey)}
-                  className="border border-[#292e42] bg-[#16161e] px-1.5 py-0.5 text-[11px] text-[#7aa2f7] focus:border-[#7aa2f7] focus:outline-none"
-                >
-                  <option value="todo">_ToDo.md</option>
-                  <option value="routines">_Rutinas.md</option>
-                  <option value="recurring">_Recurrentes.md</option>
-                </select>
-                {targetSections.length > 0 && (
-                  <select
-                    value={newTargetSection}
-                    onChange={(e) => setNewTargetSection(e.target.value)}
-                    className="border border-[#292e42] bg-[#16161e] px-1.5 py-0.5 text-[11px] text-[#e0af68] focus:border-[#7aa2f7] focus:outline-none"
-                  >
-                    {targetSections.map((s) => (
-                      <option key={s} value={s}>
-                        # {s}
-                      </option>
-                    ))}
-                  </select>
-                )}
-              </div>
-            </>
           )}
           <div className="flex items-center border border-[#292e42] bg-[#16161e] focus-within:border-[#7aa2f7]">
             <span className="pl-3 text-xs font-bold text-[#7aa2f7]">❯</span>
@@ -2150,15 +1703,7 @@ export function App() {
               type="text"
               value={newTaskText}
               onChange={(e) => setNewTaskText(e.target.value)}
-              placeholder={
-                subtaskParent
-                  ? 'añadir subtarea...'
-                  : newTargetDoc === 'routines'
-                    ? 'nuevo hábito diario...'
-                    : newTargetDoc === 'recurring'
-                      ? 'nombre de la tarea recurrente...'
-                      : 'nueva tarea...'
-              }
+              placeholder={subtaskParent ? 'añadir subtarea...' : 'nueva tarea para hoy...'}
               className="flex-1 bg-transparent px-2.5 py-2.5 text-xs text-[#c0caf5] placeholder-[#414868] focus:outline-none"
             />
             <button
@@ -2171,6 +1716,19 @@ export function App() {
             </button>
           </div>
         </form>
+      )}
+
+      {openBaseTask && (
+        <BaseTaskModal
+          task={openBaseTask}
+          today={today}
+          onClose={() => setOpenBaseTaskPath(null)}
+          onToggleEstado={handleToggleBaseTaskEstado}
+          onToggleSubtask={handleToggleBaseSubtask}
+          onAddSubtask={handleAddBaseSubtask}
+          onDeleteSubtask={handleDeleteBaseSubtask}
+          onUpdateNotes={handleUpdateBaseTaskNotes}
+        />
       )}
 
       {showSettings && (
