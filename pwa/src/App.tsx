@@ -12,9 +12,11 @@ import {
 } from 'lucide-react';
 import { BaseTaskModal } from './components/BaseTaskModal';
 import { CalendarView } from './components/CalendarView';
+import { NewBaseTaskModal, NewProximamenteModal } from './components/QuickCreateModals';
 import { SettingsModal } from './components/SettingsModal';
 import { SwipeableRow } from './components/SwipeableRow';
 import {
+  createBaseTaskContent,
   formatCountdown,
   formatLinkedSubtask,
   isUpcomingWithin7Days,
@@ -109,6 +111,8 @@ export function App() {
   const [queues, setQueues] = useState<MultiQueue>(() => loadMultiQueue());
   const [baseTasksCache, setBaseTasksCache] = useState<BaseTasksCache>(() => loadBaseTasksCache());
   const [openBaseTaskPath, setOpenBaseTaskPath] = useState<string | null>(null);
+  const [showNewProximamente, setShowNewProximamente] = useState<boolean>(false);
+  const [showNewBaseTask, setShowNewBaseTask] = useState<boolean>(false);
 
   const [syncState, setSyncState] = useState<SyncState>('idle');
   const [syncError, setSyncError] = useState<string>('');
@@ -806,6 +810,80 @@ export function App() {
     [cfg, showToast, updateBaseTaskCacheEntry]
   );
 
+  const handleAddToProximamente = useCallback(
+    (text: string) => {
+      enqueueOp('todo', {
+        kind: 'add',
+        target: { section: proximamenteSectionName, text: '', occurrence: 0 },
+        newText: text,
+        done: false,
+      });
+      showToast(`✓ Añadida a ${proximamenteSectionName}`);
+    },
+    [enqueueOp, proximamenteSectionName, showToast]
+  );
+
+  const handleCreateBaseTask = useCallback(
+    async (opts: { name: string; fecha: string; categoria: string; subcategoria: string }) => {
+      const cleanName = opts.name
+        .trim()
+        .replace(/\.md$/i, '')
+        .replace(/[/\\:]/g, '-')
+        .replace(/[*?"<>|]/g, '')
+        .trim();
+      if (!cleanName) return;
+
+      const filePath = `${BASE_TASKS_DIR}/${cleanName}.md`;
+      const content = createBaseTaskContent({
+        fecha: opts.fecha,
+        categoria: opts.categoria,
+        subcategoria: opts.subcategoria,
+      });
+
+      updateBaseTaskCacheEntry(filePath, content, '');
+      if (!isConfigValid(cfg) || !navigator.onLine) {
+        setSyncState('offline');
+        showToast(`✓ Guardada localmente: ${cleanName}`);
+        return;
+      }
+
+      setSyncState('syncing');
+      setSyncError('');
+      try {
+        const newSha = await upsertFile(
+          cfg,
+          filePath,
+          content,
+          '',
+          `todo(Tareas): create ${cleanName}`
+        );
+        baseTasksDirEtagRef.current = undefined;
+        updateBaseTaskCacheEntry(filePath, content, newSha);
+        setSyncState('synced');
+        showToast(`✓ Creada ${cleanName}`);
+      } catch (err) {
+        setSyncState(navigator.onLine ? 'error' : 'offline');
+        setSyncError(err instanceof Error ? err.message : 'Error al crear tarea');
+      }
+    },
+    [cfg, showToast, updateBaseTaskCacheEntry]
+  );
+
+  const existingCategories = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const bt of baseTasks) {
+      if (bt.categoriaLabel && !seen.has(bt.categoriaLabel.toLowerCase())) {
+        seen.set(bt.categoriaLabel.toLowerCase(), bt.categoriaRaw || bt.categoriaLabel);
+      }
+    }
+    return Array.from(seen.entries())
+      .map(([, raw]) => {
+        const label = raw.replace(/^\[\[/, '').replace(/\]\]$/, '').replace(/\.base$/i, '');
+        return { label, raw };
+      })
+      .sort((a, b) => a.label.localeCompare(b.label, 'es', { sensitivity: 'base' }));
+  }, [baseTasks]);
+
   const handleToggleBaseTaskEstado = useCallback(
     (task: BaseTask) => {
       const nextEstado = !task.estado;
@@ -1356,7 +1434,7 @@ export function App() {
       </div>
 
       {/* Main Content */}
-      <main className="flex-1 px-3 py-3 pb-24">
+      <main className="flex-1 px-3 py-3 pb-32">
         {activeTab === 'calendario' ? (
           <CalendarView
             baseTasks={baseTasks}
@@ -1771,52 +1849,84 @@ export function App() {
         )}
       </main>
 
-      {/* Ultra-minimal bottom quick-add bar (HOY only) */}
-      {activeTab === 'hoy' && (
-        <form
-          onSubmit={handleAdd}
-          className="safe-bottom fixed inset-x-0 bottom-0 z-20 mx-auto max-w-xl border-t border-[#292e42] bg-[#0f111a]/95 px-3 pt-2 backdrop-blur-sm"
-        >
-          {subtaskParent && (
-            <div className="mb-1.5 flex items-center justify-between border border-[#7dcfff]/40 bg-[#7dcfff]/10 px-2 py-1 text-[11px] text-[#7dcfff]">
-              <span className="truncate">
-                └─ subtarea de:{' '}
-                <strong>
-                  {parseTaskDisplay(subtaskParent.parent.text, false)
-                    .segments.map((s) => s.text)
-                    .join('')}
-                </strong>
-              </span>
+      {/* Bottom quick-add bar + Próximamente & Nueva Tarea buttons */}
+      <div className="safe-bottom fixed inset-x-0 bottom-0 z-20 mx-auto max-w-xl border-t border-[#292e42] bg-[#0f111a]/95 px-3 pt-2 backdrop-blur-sm">
+        {activeTab === 'hoy' && (
+          <form onSubmit={handleAdd} className="mb-2">
+            {subtaskParent && (
+              <div className="mb-1.5 flex items-center justify-between border border-[#7dcfff]/40 bg-[#7dcfff]/10 px-2 py-1 text-[11px] text-[#7dcfff]">
+                <span className="truncate">
+                  └─ subtarea de:{' '}
+                  <strong>
+                    {parseTaskDisplay(subtaskParent.parent.text, false)
+                      .segments.map((s) => s.text)
+                      .join('')}
+                  </strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSubtaskParent(null)}
+                  className="ml-2 shrink-0 text-[#7dcfff] hover:text-white"
+                  aria-label="Cancelar subtarea"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+            <div className="flex items-center border border-[#292e42] bg-[#16161e] focus-within:border-[#7aa2f7]">
+              <span className="pl-3 text-xs font-bold text-[#7aa2f7]">❯</span>
+              <input
+                ref={addInputRef}
+                type="text"
+                value={newTaskText}
+                onChange={(e) => setNewTaskText(e.target.value)}
+                placeholder={subtaskParent ? 'añadir subtarea...' : 'nueva tarea para hoy...'}
+                className="flex-1 bg-transparent px-2.5 py-2.5 text-xs text-[#c0caf5] placeholder-[#414868] focus:outline-none"
+              />
               <button
-                type="button"
-                onClick={() => setSubtaskParent(null)}
-                className="ml-2 shrink-0 text-[#7dcfff] hover:text-white"
-                aria-label="Cancelar subtarea"
+                type="submit"
+                disabled={!newTaskText.trim()}
+                className="flex h-9 items-center gap-1 border-l border-[#292e42] px-3 text-xs font-semibold text-[#7aa2f7] transition active:bg-[#7aa2f7] active:text-[#0f111a] disabled:text-[#3b4261]"
+                aria-label="Añadir tarea"
               >
-                <X className="h-3.5 w-3.5" />
+                <CornerDownLeft className="h-3.5 w-3.5" />
               </button>
             </div>
-          )}
-          <div className="flex items-center border border-[#292e42] bg-[#16161e] focus-within:border-[#7aa2f7]">
-            <span className="pl-3 text-xs font-bold text-[#7aa2f7]">❯</span>
-            <input
-              ref={addInputRef}
-              type="text"
-              value={newTaskText}
-              onChange={(e) => setNewTaskText(e.target.value)}
-              placeholder={subtaskParent ? 'añadir subtarea...' : 'nueva tarea para hoy...'}
-              className="flex-1 bg-transparent px-2.5 py-2.5 text-xs text-[#c0caf5] placeholder-[#414868] focus:outline-none"
-            />
-            <button
-              type="submit"
-              disabled={!newTaskText.trim()}
-              className="flex h-9 items-center gap-1 border-l border-[#292e42] px-3 text-xs font-semibold text-[#7aa2f7] transition active:bg-[#7aa2f7] active:text-[#0f111a] disabled:text-[#3b4261]"
-              aria-label="Añadir tarea"
-            >
-              <CornerDownLeft className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        </form>
+          </form>
+        )}
+
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() => setShowNewProximamente(true)}
+            className="flex items-center justify-center gap-1.5 border border-[#e0af68]/45 bg-[#e0af68]/10 px-2.5 py-2 text-[11px] font-semibold tracking-wide text-[#e0af68] transition active:bg-[#e0af68] active:text-[#0f111a]"
+          >
+            <span>+ Próximamente</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowNewBaseTask(true)}
+            className="flex items-center justify-center gap-1.5 border border-[#ff9e64]/45 bg-[#ff9e64]/10 px-2.5 py-2 text-[11px] font-semibold tracking-wide text-[#ff9e64] transition active:bg-[#ff9e64] active:text-[#0f111a]"
+          >
+            <span>+ Tarea</span>
+          </button>
+        </div>
+      </div>
+
+      {showNewProximamente && (
+        <NewProximamenteModal
+          sectionName={proximamenteSectionName}
+          onClose={() => setShowNewProximamente(false)}
+          onSubmit={handleAddToProximamente}
+        />
+      )}
+
+      {showNewBaseTask && (
+        <NewBaseTaskModal
+          existingCategories={existingCategories}
+          onClose={() => setShowNewBaseTask(false)}
+          onCreate={handleCreateBaseTask}
+        />
       )}
 
       {openBaseTask && (
