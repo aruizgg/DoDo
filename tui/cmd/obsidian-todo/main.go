@@ -10,6 +10,10 @@ import (
 )
 
 func main() {
+	if configureWindow() {
+		return
+	}
+
 	cfg, err := config.Load()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error loading config: %v\n", err)

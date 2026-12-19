@@ -41,6 +41,13 @@ todo
 ### En Windows (PowerShell)
 ```powershell
 cd tui
+.\install-windows.ps1
+```
+Instala `DoDo.exe` en `%LOCALAPPDATA%\DoDo` y crea/actualiza el acceso directo en el Menú Inicio (y en la barra de tareas si ya está anclado) con su propio icono de aplicación en lugar de agruparse bajo la terminal genérica.
+
+Si prefieres compilar manualmente en el directorio actual:
+```powershell
+cd tui
 go build -ldflags="-s -w" -o obsidian-todo.exe ./cmd/obsidian-todo
 .\obsidian-todo.exe
 ```
